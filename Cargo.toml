@@ -82,6 +82,10 @@ ohos-native-buffer-sys = { version = "0.0.1" }
 ohos-init-binding = { version = "0.0.3" }
 ohos-qos-binding = { version = "0.1.0" }
 ohos-bundle-binding = { version = "0.1.0" }
+ohos-display-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings" }
+ohos-pasteboard-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings", features = ["api-13"] }
+ohos-udmf-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings", features = ["api-13"] }
+
 hms-opengtx-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings" }
 
 [target.'cfg(target_env = "ohos")'.build-dependencies]
