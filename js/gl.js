@@ -696,6 +696,12 @@ function html_input_forward_key(e, down) {
     }
 }
 
+// One listener for every mirror element: one per element would keep each
+// replaced element alive.
+document.addEventListener("selectionchange", function (e) {
+    if (html_input_element && document.activeElement === html_input_element) html_input_send_state();
+});
+
 function html_input_create(config) {
     var multiline = config.kind == 8;
     var tag = multiline ? "textarea" : "input";
@@ -733,9 +739,6 @@ function html_input_create(config) {
         });
         elem.addEventListener("input", function (e) {
             html_input_send_state();
-        });
-        document.addEventListener("selectionchange", function (e) {
-            if (document.activeElement === elem) html_input_send_state();
         });
         elem.addEventListener("keydown", function (e) {
             if (e.isComposing || e.keyCode === 229) return;
