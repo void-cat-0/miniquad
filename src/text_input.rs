@@ -1,7 +1,7 @@
 //! Text input sessions: how an application tells the platform that a text
 //! field is focused, and what kind of text it edits.
 //!
-//! The protocol follows Flutter's text input channel:
+//! A session has four steps:
 //!
 //! 1. [`window::start_text_input`](crate::window::start_text_input) when a
 //!    field gains focus. Desktop platforms enable the input method; mobile

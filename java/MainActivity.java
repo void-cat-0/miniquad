@@ -572,8 +572,8 @@ public class MainActivity extends Activity {
     }
 
     // Floating text toolbar (Cut, Copy, Paste, Select all), the same
-    // ActionMode.TYPE_FLOATING toolbar that native text fields and Chrome
-    // show. Rust opens it with the selection's bounds in surface pixels.
+    // ActionMode.TYPE_FLOATING toolbar native text fields show. Rust opens it
+    // with the selection's bounds in surface pixels.
     private ActionMode mTextMenu = null;
     private final android.graphics.Rect mTextMenuRect = new android.graphics.Rect();
 
