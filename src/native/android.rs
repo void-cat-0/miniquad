@@ -1033,25 +1033,31 @@ pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut 
     let get_object_class = (**env).GetObjectClass.unwrap();
     let call_object_method = (**env).CallObjectMethod.unwrap();
 
+    let delete_local_ref = (**env).DeleteLocalRef.unwrap();
+
+    let class = get_object_class(env, ACTIVITY);
     let mid = (get_method_id)(
         env,
-        get_object_class(env, ACTIVITY),
+        class,
         c"getAssets".as_ptr() as _,
         c"()Landroid/content/res/AssetManager;".as_ptr() as _,
     );
+    delete_local_ref(env, class);
     let asset_manager = (call_object_method)(env, ACTIVITY, mid);
     let mgr = AAssetManager_fromJava(env, asset_manager);
     let asset = ndk_sys::AAssetManager_open(mgr, filepath, ndk_sys::AASSET_MODE_BUFFER as _);
+    delete_local_ref(env, asset_manager);
     if asset.is_null() {
         return;
     }
     let length = ndk_sys::AAsset_getLength64(asset);
-    // TODO: memory leak right here! this buffer would never freed
+    // The caller frees it with `libc::free`.
     let buffer = libc::malloc(length as _);
     if ndk_sys::AAsset_read(asset, buffer, length as _) > 0 {
-        ndk_sys::AAsset_close(asset);
-
         (*out).content_length = length as _;
         (*out).content = buffer as _;
+    } else {
+        libc::free(buffer);
     }
+    ndk_sys::AAsset_close(asset);
 }}

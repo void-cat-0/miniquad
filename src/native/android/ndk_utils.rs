@@ -38,7 +38,11 @@ macro_rules! call_method {
         let method = get_method_id($env, class, method.as_ptr() as _, sig.as_ptr() as _);
         assert!(!method.is_null());
 
-        call_object_method($env, $obj, method, $($args,)*)
+        let result = call_object_method($env, $obj, method, $($args,)*);
+        // The render thread never detaches from the VM, so its local
+        // references are freed only here.
+        (**$env).DeleteLocalRef.unwrap()($env, class);
+        result
     }};
 }
 
