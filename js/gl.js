@@ -1144,6 +1144,9 @@ var importObject = {
         glCopyTexImage2D: function (target, level, internalformat, x, y, width, height, border) {
             gl.copyTexImage2D(target, level, internalformat, x, y, width, height, border);
         },
+        glCopyTexSubImage2D: function (target, level, xoffset, yoffset, x, y, width, height) {
+            gl.copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+        },
 
         glShaderSource: function (shader, count, string, length) {
             GL.validateGLObjectID(GL.shaders, shader, 'glShaderSource', 'shader');
