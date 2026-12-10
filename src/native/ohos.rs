@@ -869,6 +869,7 @@ pub fn set_interceptor_state(state: bool) -> bool {
         unsafe {
             let ret = OH_Input_AddInputEventInterceptor(callback, std::ptr::null_mut());
             if ret.is_err() {
+                drop(Box::from_raw(callback));
                 hilog_info!("add input Event Interceptor failed , ret: {:?}", ret);
                 call_request_callback(
                     r#"{"action":"interceptor_state","state":false}"#.to_string(),
