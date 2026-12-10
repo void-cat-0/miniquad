@@ -99,15 +99,15 @@ where
     }
 }
 
-pub unsafe fn sapp_width() -> ::core::ffi::c_int {
+pub unsafe fn sapp_width() -> ::core::ffi::c_int { unsafe {
     canvas_width()
-}
+}}
 
-pub unsafe fn sapp_height() -> ::core::ffi::c_int {
+pub unsafe fn sapp_height() -> ::core::ffi::c_int { unsafe {
     canvas_height()
-}
+}}
 
-extern "C" {
+unsafe extern "C" {
     pub fn setup_canvas_size(high_dpi: bool);
     pub fn run_animation_loop(blocking: bool);
     pub fn canvas_width() -> i32;
@@ -140,37 +140,44 @@ extern "C" {
     pub fn now() -> f64;
 
     pub fn sapp_show_keyboard(show: bool);
-    pub fn sapp_update_text_input_state(
+    pub fn sapp_start_text_input(
+        kind: u32,
+        action: u32,
+        autocorrect: bool,
+        capitalization: u32,
+        read_only: bool,
+    );
+    pub fn sapp_stop_text_input();
+    pub fn sapp_set_text_input_state(
         text_ptr: *const u8,
         text_len: usize,
-        sel_start: usize,
-        sel_end: usize,
-        is_password: bool,
-        is_multiline: bool,
-        element_id: u64,
-        max_length: usize,
+        sel_start: i32,
+        sel_end: i32,
+        comp_start: i32,
+        comp_end: i32,
     );
-    pub fn sapp_set_ime_position(x: i32, y: i32);
-    pub fn sapp_set_ime_enabled(enabled: bool);
+    pub fn sapp_set_text_input_rect(x: f32, y: f32, w: f32, h: f32);
+    pub fn sapp_vibrate(milliseconds: u32);
+    pub fn sapp_open_file_picker(accept: *const u8, accept_len: usize, multiple: bool);
 }
 
-unsafe fn show_mouse(shown: bool) {
+unsafe fn show_mouse(shown: bool) { unsafe {
     if shown != CURSOR_SHOW {
         CURSOR_SHOW = shown;
         update_cursor();
     }
-}
+}}
 
-unsafe fn set_mouse_cursor(icon: crate::CursorIcon) {
+unsafe fn set_mouse_cursor(icon: crate::CursorIcon) { unsafe {
     if CURSOR_ICON != icon {
         CURSOR_ICON = icon;
         if CURSOR_SHOW {
             update_cursor();
         }
     }
-}
+}}
 
-pub unsafe fn update_cursor() {
+pub unsafe fn update_cursor() { unsafe {
     let css_name = if !CURSOR_SHOW {
         "none"
     } else {
@@ -190,16 +197,16 @@ pub unsafe fn update_cursor() {
         }
     };
     sapp_set_cursor(css_name.as_ptr(), css_name.len());
-}
+}}
 
 // gl.js version required to be shipped alongside this rust code.
 // "crate_version" is a misleading, but it can't be changed for legacy reasons.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn crate_version() -> u32 {
     2
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn allocate_vec_u8(len: usize) -> *mut u8 {
     let mut string = vec![0u8; len];
     let ptr = string.as_mut_ptr();
@@ -225,14 +232,15 @@ impl crate::native::Clipboard for Clipboard {
     }
 }
 
-#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_clipboard_paste(msg: *mut u8, len: usize) {
     let msg = unsafe { String::from_raw_parts(msg, len, len) };
 
     *CLIPBOARD.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(msg);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn frame() {
     REQUESTS.with(|r| {
         while let Ok(request) = r.borrow_mut().as_mut().unwrap().try_recv() {
@@ -248,31 +256,41 @@ pub extern "C" fn frame() {
                 Request::ShowKeyboard(show) => unsafe {
                     sapp_show_keyboard(show);
                 },
-                Request::UpdateTextInputState {
-                    text,
-                    selection_start,
-                    selection_end,
-                    is_password,
-                    is_multiline,
-                    element_id,
-                    max_length,
-                } => unsafe {
-                    sapp_update_text_input_state(
-                        text.as_ptr(),
-                        text.len(),
-                        selection_start,
-                        selection_end,
-                        is_password,
-                        is_multiline,
-                        element_id,
-                        max_length,
+                Request::StartTextInput(config) => unsafe {
+                    sapp_start_text_input(
+                        config.kind as u32,
+                        config.action as u32,
+                        config.autocorrect,
+                        config.capitalization as u32,
+                        config.read_only,
                     );
                 },
-                Request::SetImePosition { x, y } => unsafe {
-                    sapp_set_ime_position(x, y);
+                Request::StopTextInput => unsafe { sapp_stop_text_input() },
+                Request::SetTextInputState(state) => unsafe {
+                    sapp_set_text_input_state(
+                        state.text.as_ptr(),
+                        state.text.len(),
+                        state.selection_start,
+                        state.selection_end,
+                        state.composing_start,
+                        state.composing_end,
+                    );
                 },
-                Request::SetImeEnabled(enabled) => unsafe {
-                    sapp_set_ime_enabled(enabled);
+                Request::SetTextInputRect { x, y, w, h } => unsafe {
+                    sapp_set_text_input_rect(x, y, w, h);
+                },
+                Request::OpenFilePicker(picker) => unsafe {
+                    let accept = picker.accept();
+                    sapp_open_file_picker(accept.as_ptr(), accept.len(), picker.multiple);
+                },
+                Request::HapticFeedback(kind) => unsafe {
+                    use crate::HapticFeedback as H;
+                    sapp_vibrate(match kind {
+                        H::Light | H::Selection => 8,
+                        H::Medium | H::Success => 15,
+                        H::Heavy | H::Warning => 25,
+                        H::Error => 40,
+                    });
                 },
                 _ => {}
             }
@@ -284,7 +302,8 @@ pub extern "C" fn frame() {
     });
 }
 
-#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_ime_state_changed(
     text_ptr: *mut u8,
     text_len: usize,
@@ -309,7 +328,29 @@ pub extern "C" fn on_ime_state_changed(
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
+pub extern "C" fn on_text_input_action(action: u32) {
+    use crate::TextInputAction as A;
+    let action = match action {
+        1 => A::Done,
+        2 => A::Go,
+        3 => A::Next,
+        4 => A::Previous,
+        5 => A::Search,
+        6 => A::Send,
+        7 => A::Newline,
+        _ => crate::text_input::session().map_or(A::Done, |config| config.resolved_action()),
+    };
+    tl_event_handler(|event_handler| event_handler.text_input_action_event(action));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn on_soft_keyboard(visible: u32, x: f32, y: f32, w: f32, h: f32) {
+    tl_event_handler(|event_handler| event_handler.soft_keyboard_event(visible != 0, x, y, w, h));
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_ime_preedit(text_ptr: *mut u8, text_len: usize) {
     let text = unsafe { String::from_raw_parts(text_ptr, text_len, text_len) };
     tl_event_handler(|event_handler| {
@@ -318,7 +359,8 @@ pub extern "C" fn on_ime_preedit(text_ptr: *mut u8, text_len: usize) {
     });
 }
 
-#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_ime_commit(text_ptr: *mut u8, text_len: usize) {
     let text = if text_ptr.is_null() || text_len == 0 {
         None
@@ -330,21 +372,21 @@ pub extern "C" fn on_ime_commit(text_ptr: *mut u8, text_len: usize) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_move(x: i32, y: i32) {
     tl_event_handler(|event_handler| {
         event_handler.mouse_motion_event(x as _, y as _);
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn raw_mouse_move(dx: i32, dy: i32) {
     tl_event_handler(|event_handler| {
         event_handler.raw_mouse_motion(dx as _, dy as _);
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_down(x: i32, y: i32, btn: i32) {
     let btn = keycodes::translate_mouse_button(btn);
 
@@ -353,7 +395,7 @@ pub extern "C" fn mouse_down(x: i32, y: i32, btn: i32) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_up(x: i32, y: i32, btn: i32) {
     let btn = keycodes::translate_mouse_button(btn);
 
@@ -362,14 +404,14 @@ pub extern "C" fn mouse_up(x: i32, y: i32, btn: i32) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_wheel(dx: i32, dy: i32) {
     tl_event_handler(|event_handler| {
         event_handler.mouse_wheel_event(dx as _, dy as _);
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn key_down(key: u32, modifiers: u32, repeat: bool) {
     let key = keycodes::translate_keycode(key as _);
     let mods = keycodes::translate_mod(modifiers as _);
@@ -379,7 +421,7 @@ pub extern "C" fn key_down(key: u32, modifiers: u32, repeat: bool) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn key_press(key: u32) {
     if let Some(key) = char::from_u32(key) {
         tl_event_handler(|event_handler| {
@@ -388,7 +430,7 @@ pub extern "C" fn key_press(key: u32) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn key_up(key: u32, modifiers: u32) {
     let key = keycodes::translate_keycode(key as _);
     let mods = keycodes::translate_mod(modifiers as _);
@@ -398,7 +440,7 @@ pub extern "C" fn key_up(key: u32, modifiers: u32) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn resize(width: i32, height: i32) {
     {
         let mut d = crate::native_display().lock().unwrap();
@@ -410,7 +452,7 @@ pub extern "C" fn resize(width: i32, height: i32) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn touch(phase: u32, id: u32, x: f32, y: f32) {
     let phase = keycodes::translate_touch_phase(phase as _);
     tl_event_handler(|event_handler| {
@@ -419,19 +461,19 @@ pub extern "C" fn touch(phase: u32, id: u32, x: f32, y: f32) {
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_leave() {
     tl_event_handler(|event_handler| event_handler.mouse_leave_event());
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn mouse_enter(x: f32, y: f32) {
     tl_event_handler(|event_handler| {
         event_handler.mouse_enter_event(crate::MouseButton::Unknown, x, y)
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn focus(has_focus: bool) {
     tl_event_handler(|event_handler| {
         if has_focus {
@@ -442,18 +484,20 @@ pub extern "C" fn focus(has_focus: bool) {
     });
 }
 
-#[no_mangle]
-pub extern "C" fn on_files_dropped_start() {
+#[unsafe(no_mangle)]
+pub extern "C" fn on_files_dropped_start(x: f32, y: f32) {
     let mut d = crate::native_display().lock().unwrap();
     d.dropped_files = Default::default();
+    d.dropped_files.position = Some((x, y));
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_files_dropped_finish() {
     tl_event_handler(|event_handler| event_handler.files_dropped_event());
 }
 
-#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
 pub extern "C" fn on_file_dropped(
     path: *mut u8,
     path_len: usize,
@@ -466,4 +510,35 @@ pub extern "C" fn on_file_dropped(
 
     d.dropped_files.paths.push(path);
     d.dropped_files.bytes.push(bytes);
+}
+
+thread_local! {
+    /// Files of the picker that is handing them over.
+    static PICKING: RefCell<Vec<crate::file_picker::PickedFile>> = const { RefCell::new(Vec::new()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn on_files_picked_start() {
+    PICKING.with_borrow_mut(Vec::clear);
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn on_file_picked(name: *mut u8, name_len: usize, bytes: *mut u8, bytes_len: usize) {
+    let name = String::from_utf8_lossy(&unsafe { Vec::from_raw_parts(name, name_len, name_len) }).into_owned();
+    let bytes = unsafe { Vec::from_raw_parts(bytes, bytes_len, bytes_len) };
+    PICKING.with_borrow_mut(|files| {
+        files.push(crate::file_picker::PickedFile {
+            name,
+            path: None,
+            bytes: Some(bytes),
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn on_files_picked_finish() {
+    crate::native::finish_picking(PICKING.with_borrow_mut(std::mem::take));
+    tl_event_handler(|event_handler| crate::native::announce_picked_files(event_handler));
+    unsafe { sapp_schedule_update() };
 }

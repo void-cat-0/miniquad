@@ -52,7 +52,13 @@ struct WaylandPayload {
     xkb_compose_table: *mut xkb_compose_table,
     xkb_compose_state: *mut xkb_compose_state,
     compose_preediting: bool,
-    external_ime_active: bool,
+    /// An input method composition is showing; keys go to it, not to chars.
+    ime_preediting: bool,
+    /// text-input-v3 events are double-buffered until `done`.
+    ime_pending_preedit: Option<(String, i32, i32)>,
+    ime_pending_commit: Option<String>,
+    /// Caret rectangle in physical window pixels.
+    ime_rect: (f32, f32, f32, f32),
     keymap: XkbKeymap,
 
     egl_window: *mut wl_egl_window,
@@ -97,7 +103,7 @@ impl WaylandPayload {
         &mut self,
         key: core::ffi::c_uint,
         repeat: bool,
-    ) {
+    ) { unsafe {
         let libxkb = &mut self.xkb;
         let keymap = &self.keymap;
         let xkb_state = self.xkb_state;
@@ -107,7 +113,7 @@ impl WaylandPayload {
         let keycode = keycodes::translate_keysym(keysym_raw);
         self.events.push(WaylandEvent::KeyDown(keycode, keymods, repeat));
 
-        if self.external_ime_active {
+        if self.ime_preediting {
             return;
         }
 
@@ -172,12 +178,11 @@ impl WaylandPayload {
                     }
                     (libxkb.xkb_compose_state_reset)(compose_state);
                 }
-                XKB_COMPOSE_NOTHING => {
-                    if self.compose_preediting {
+                XKB_COMPOSE_NOTHING
+                    if self.compose_preediting => {
                         self.compose_preediting = false;
                         self.events.push(WaylandEvent::ImePreedit(String::new(), 0));
                     }
-                }
                 _ => {}
             }
         }
@@ -188,12 +193,12 @@ impl WaylandPayload {
                 self.events.push(WaylandEvent::Char(chr, keymods, repeat));
             }
         }
-    }
+    }}
     /// Poll new events, `blocking` specifies whether it should block until a new event is
     /// available
     // needs to combine both the Wayland events and the key repeat events
     // the implementation is translated from glfw
-    unsafe fn poll_new_event(&mut self, blocking: bool) {
+    unsafe fn poll_new_event(&mut self, blocking: bool) { unsafe {
         let mut fds = [
             libc::pollfd {
                 fd: (self.client.wl_display_get_fd)(self.display),
@@ -267,8 +272,8 @@ impl WaylandPayload {
                 panic!("Wayland display error with code {}", errno)
             }
         }
-    }
-    unsafe fn init_data_device(&mut self) {
+    }}
+    unsafe fn init_data_device(&mut self) { unsafe {
         self.data_device = wl_request_constructor!(
             self.client,
             self.data_device_manager,
@@ -280,6 +285,7 @@ impl WaylandPayload {
         DATA_DEVICE_LISTENER.data_offer = data_device_handle_data_offer;
         DATA_DEVICE_LISTENER.enter = drag_n_drop::data_device_handle_enter;
         DATA_DEVICE_LISTENER.leave = drag_n_drop::data_device_handle_leave;
+        DATA_DEVICE_LISTENER.motion = drag_n_drop::data_device_handle_motion;
         DATA_DEVICE_LISTENER.drop = drag_n_drop::data_device_handle_drop;
         DATA_DEVICE_LISTENER.selection = clipboard::data_device_handle_selection;
         (self.client.wl_proxy_add_listener)(
@@ -287,8 +293,8 @@ impl WaylandPayload {
             &DATA_DEVICE_LISTENER as *const _ as _,
             self as *mut _ as _,
         );
-    }
-    unsafe fn init_pointer_context(&mut self) {
+    }}
+    unsafe fn init_pointer_context(&mut self) { unsafe {
         if !self.pointer_context.cursor_shape_manager.is_null() {
             self.pointer_context.cursor_shape_device = wl_request_constructor!(
                 self.client,
@@ -301,8 +307,8 @@ impl WaylandPayload {
         } else {
             eprintln!("Wayland compositor does not support cursor shape");
         }
-    }
-    unsafe fn init_text_input(&mut self) {
+    }}
+    unsafe fn init_text_input(&mut self) { unsafe {
         if self.text_input_manager.is_null() || self.seat.is_null() {
             return;
         }
@@ -328,9 +334,9 @@ impl WaylandPayload {
             &TEXT_INPUT_LISTENER as *const _ as _,
             self as *mut _ as _,
         );
-    }
+    }}
 
-    unsafe fn set_fullscreen(&mut self, full: bool) {
+    unsafe fn set_fullscreen(&mut self, full: bool) { unsafe {
         if full {
             wl_request!(
                 self.client,
@@ -345,7 +351,7 @@ impl WaylandPayload {
                 extensions::xdg_shell::xdg_toplevel::unset_fullscreen
             );
         }
-    }
+    }}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -427,11 +433,11 @@ impl KeyboardContext {
         keymap: &XkbKeymap,
         xkb_state: *mut xkb_state,
         events: &mut Vec<WaylandEvent>,
-    ) {
+    ) { unsafe {
         if let Some(key) = self.repeated_key {
             self.generate_key_events(libxkb, keymap, xkb_state, key, true, events)
         }
-    }
+    }}
     unsafe fn generate_key_events(
         &self,
         libxkb: &mut LibXkbCommon,
@@ -440,7 +446,7 @@ impl KeyboardContext {
         key: core::ffi::c_uint,
         repeat: bool,
         events: &mut Vec<WaylandEvent>,
-    ) {
+    ) { unsafe {
         let keymods = keymap.get_keymods(libxkb, xkb_state);
 
         // The keycodes in Miniquad are obtained without modifiers
@@ -456,7 +462,7 @@ impl KeyboardContext {
                 events.push(WaylandEvent::Char(chr, keymods, repeat));
             }
         }
-    }
+    }}
 }
 
 struct PointerContext {
@@ -498,7 +504,7 @@ impl PointerContext {
         client: &mut LibWaylandClient,
         icon: Option<crate::CursorIcon>,
         serial: core::ffi::c_uint,
-    ) {
+    ) { unsafe {
         self.cursor_icon = icon;
         if let Some(icon) = icon {
             if !self.cursor_shape_device.is_null() {
@@ -521,7 +527,7 @@ impl PointerContext {
                 0
             );
         }
-    }
+    }}
     fn handle_enter(&mut self, client: &mut LibWaylandClient, serial: core::ffi::c_uint) {
         self.enter_serial = Some(serial);
         let change = self.queued_cursor_icon.take().unwrap_or(self.cursor_icon);
@@ -541,7 +547,7 @@ impl PointerContext {
             self.queued_cursor_icon = Some(icon);
         }
     }
-    unsafe fn set_grab(&mut self, data: *mut std::ffi::c_void, grab: bool) {
+    unsafe fn set_grab(&mut self, data: *mut std::ffi::c_void, grab: bool) { unsafe {
         let display: &mut WaylandPayload = &mut *(data as *mut _);
         if grab {
             if self.locked_pointer.is_null() {
@@ -595,7 +601,7 @@ impl PointerContext {
                 self.relative_pointer = std::ptr::null_mut();
             }
         }
-    }
+    }}
 }
 
 static mut SEAT_LISTENER: wl_seat_listener = wl_seat_listener::dummy();
@@ -616,7 +622,7 @@ unsafe extern "C" fn seat_handle_capabilities(
     data: *mut std::ffi::c_void,
     seat: *mut wl_seat,
     caps: wl_seat_capability,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
 
     if caps & wl_seat_capability_WL_SEAT_CAPABILITY_POINTER != 0 {
@@ -678,7 +684,7 @@ unsafe extern "C" fn seat_handle_capabilities(
             data,
         );
     }
-}
+}}
 
 #[derive(Clone, Copy)]
 struct InputPosition {
@@ -708,7 +714,8 @@ enum WaylandEvent {
     PointerButton(MouseButton, bool, InputPosition),
     PointerAxis(f32, f32),
     Touch(crate::TouchPhase, u64, InputPosition, f64),
-    FilesDropped(String),
+    /// The dropped files' URI list, and where, in logical pixels.
+    FilesDropped(String, (f32, f32)),
     Resize(f32, f32),
     WindowMinimized,
     WindowRestored,
@@ -723,7 +730,7 @@ unsafe extern "C" fn keyboard_handle_keymap(
     _format: u32,
     fd: i32,
     size: u32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     let map_shm = libc::mmap(
         std::ptr::null_mut::<std::ffi::c_void>(),
@@ -749,25 +756,25 @@ unsafe extern "C" fn keyboard_handle_keymap(
     if !display.xkb_compose_state.is_null() {
         (display.xkb.xkb_compose_state_reset)(display.xkb_compose_state);
     }
-}
+}}
 unsafe extern "C" fn keyboard_handle_enter(
     data: *mut ::core::ffi::c_void,
     _wl_keyboard: *mut wl_keyboard,
     serial: ::core::ffi::c_uint,
     _surface: *mut wl_surface,
     _keys: *mut wl_array,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     // Needed for setting the clipboard
     display.keyboard_context.enter_serial = Some(serial);
     display.events.push(WaylandEvent::WindowRestored);
-}
+}}
 unsafe extern "C" fn keyboard_handle_leave(
     data: *mut ::core::ffi::c_void,
     _wl_keyboard: *mut wl_keyboard,
     _serial: u32,
     _surface: *mut wl_surface,
-) {
+) { unsafe {
     // Clear modifiers
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     (display.xkb.xkb_state_update_mask)(display.xkb_state, 0, 0, 0, 0, 0, 0);
@@ -781,7 +788,7 @@ unsafe extern "C" fn keyboard_handle_leave(
         (display.xkb.xkb_compose_state_reset)(display.xkb_compose_state);
     }
     display.events.push(WaylandEvent::WindowMinimized);
-}
+}}
 unsafe extern "C" fn keyboard_handle_key(
     data: *mut ::core::ffi::c_void,
     _wl_keyboard: *mut wl_keyboard,
@@ -789,7 +796,7 @@ unsafe extern "C" fn keyboard_handle_key(
     _time: u32,
     key: u32,
     state: wl_keyboard_key_state,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     let libxkb = &mut display.xkb;
     let xkb_keymap = display.keymap.xkb_keymap;
@@ -816,7 +823,7 @@ unsafe extern "C" fn keyboard_handle_key(
             eprintln!("Unknown wl_keyboard::key_state");
         }
     };
-}
+}}
 unsafe extern "C" fn keyboard_handle_modifiers(
     data: *mut ::core::ffi::c_void,
     _wl_keyboard: *mut wl_keyboard,
@@ -825,7 +832,7 @@ unsafe extern "C" fn keyboard_handle_modifiers(
     mods_latched: u32,
     mods_locked: u32,
     group: u32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     (display.xkb.xkb_state_update_mask)(
         display.xkb_state,
@@ -836,13 +843,13 @@ unsafe extern "C" fn keyboard_handle_modifiers(
         0,
         group,
     );
-}
+}}
 unsafe extern "C" fn keyboard_handle_repeat_info(
     data: *mut ::core::ffi::c_void,
     _wl_keyboard: *mut wl_keyboard,
     rate: i32,
     delay: i32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     display.keyboard_context.repeat_info = if rate == 0 {
         RepeatInfo::NoRepeat
@@ -852,7 +859,7 @@ unsafe extern "C" fn keyboard_handle_repeat_info(
             gap: Duration::from_micros(1_000_000 / rate as u64),
         }
     };
-}
+}}
 
 unsafe extern "C" fn pointer_handle_enter(
     data: *mut ::core::ffi::c_void,
@@ -861,7 +868,7 @@ unsafe extern "C" fn pointer_handle_enter(
     surface: *mut wl_surface,
     surface_x: i32,
     surface_y: i32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     display.focused_window = surface;
     if surface == display.surface {
@@ -874,20 +881,20 @@ unsafe extern "C" fn pointer_handle_enter(
             .pointer_context
             .handle_enter(&mut display.client, serial);
     }
-}
+}}
 
 unsafe extern "C" fn pointer_handle_leave(
     data: *mut ::core::ffi::c_void,
     _wl_pointer: *mut wl_pointer,
     _serial: u32,
     surface: *mut wl_surface,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     display.pointer_context.enter_serial = None;
     if surface == display.surface {
         display.events.push(WaylandEvent::PointerLeave);
     }
-}
+}}
 
 unsafe extern "C" fn pointer_handle_motion(
     data: *mut ::core::ffi::c_void,
@@ -895,7 +902,7 @@ unsafe extern "C" fn pointer_handle_motion(
     _time: u32,
     surface_x: i32,
     surface_y: i32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     if display.focused_window == display.surface {
         let scale = crate::native_display().lock().unwrap().dpi_scale;
@@ -904,7 +911,7 @@ unsafe extern "C" fn pointer_handle_motion(
         let position = InputPosition::from_logical(logical, scale);
         display.events.push(WaylandEvent::PointerMotion(position));
     }
-}
+}}
 unsafe extern "C" fn pointer_handle_button(
     data: *mut ::core::ffi::c_void,
     _wl_pointer: *mut wl_pointer,
@@ -912,7 +919,7 @@ unsafe extern "C" fn pointer_handle_button(
     _time: u32,
     button: u32,
     state: u32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     if display.focused_window == display.surface {
         // The code is defined in the kernel's linux/input-event-codes.h header file, e.g. BTN_LEFT
@@ -928,14 +935,14 @@ unsafe extern "C" fn pointer_handle_button(
             .events
             .push(WaylandEvent::PointerButton(button, state == 1, position));
     }
-}
+}}
 unsafe extern "C" fn pointer_handle_axis(
     data: *mut ::core::ffi::c_void,
     _wl_pointer: *mut wl_pointer,
     _time: u32,
     axis: u32,
     value: i32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     let mut value = wl_fixed_to_double(value);
     // https://wayland-book.com/seat/pointer.html
@@ -948,7 +955,7 @@ unsafe extern "C" fn pointer_handle_axis(
         // Horizontal scroll
         display.events.push(WaylandEvent::PointerAxis(value, 0.0));
     }
-}
+}}
 
 unsafe extern "C" fn relative_pointer_handle_relative_motion(
     data: *mut ::core::ffi::c_void,
@@ -959,7 +966,7 @@ unsafe extern "C" fn relative_pointer_handle_relative_motion(
     dy: wl_fixed_t,
     _dx_unaccel: wl_fixed_t,
     _dy_unaccel: wl_fixed_t,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     if display.focused_window == display.surface {
         // From wl_fixed_to_double(), it simply divides by 256
@@ -967,7 +974,7 @@ unsafe extern "C" fn relative_pointer_handle_relative_motion(
         let dy = wl_fixed_to_double(dy);
         display.events.push(WaylandEvent::RawMotion(dx, dy));
     }
-}
+}}
 
 unsafe extern "C" fn output_handle_scale(
     _data: *mut std::ffi::c_void,
@@ -992,7 +999,7 @@ unsafe extern "C" fn touch_handle_down(
     id: core::ffi::c_int,
     x: wl_fixed_t,
     y: wl_fixed_t,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     display.focused_window = surface;
     if display.focused_window == display.surface {
@@ -1007,7 +1014,7 @@ unsafe extern "C" fn touch_handle_down(
             time as f64 / 1000.,
         ));
     }
-}
+}}
 
 unsafe extern "C" fn touch_handle_motion(
     data: *mut std::ffi::c_void,
@@ -1016,7 +1023,7 @@ unsafe extern "C" fn touch_handle_motion(
     id: core::ffi::c_int,
     x: wl_fixed_t,
     y: wl_fixed_t,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     if display.focused_window == display.surface {
         let scale = crate::native_display().lock().unwrap().dpi_scale;
@@ -1030,7 +1037,7 @@ unsafe extern "C" fn touch_handle_motion(
             time as f64 / 1000.,
         ));
     }
-}
+}}
 
 unsafe extern "C" fn touch_handle_up(
     data: *mut std::ffi::c_void,
@@ -1038,7 +1045,7 @@ unsafe extern "C" fn touch_handle_up(
     _serial: core::ffi::c_uint,
     time: core::ffi::c_uint,
     id: core::ffi::c_int,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     if display.focused_window == display.surface {
         if let Some(position) = display.touch_positions.remove(&id) {
@@ -1050,9 +1057,9 @@ unsafe extern "C" fn touch_handle_up(
             ));
         }
     }
-}
+}}
 
-unsafe extern "C" fn touch_handle_cancel(data: *mut std::ffi::c_void, _touch: *mut wl_touch) {
+unsafe extern "C" fn touch_handle_cancel(data: *mut std::ffi::c_void, _touch: *mut wl_touch) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     for (id, position) in display.touch_positions.drain() {
         display.events.push(WaylandEvent::Touch(
@@ -1062,62 +1069,57 @@ unsafe extern "C" fn touch_handle_cancel(data: *mut std::ffi::c_void, _touch: *m
             0.0,
         ));
     }
-}
+}}
 
 unsafe extern "C" fn text_input_handle_enter(
-    _data: *mut core::ffi::c_void,
+    data: *mut core::ffi::c_void,
     _text_input: *mut extensions::text_input::zwp_text_input_v3,
     _surface: *mut wl_surface,
-) {
-    // IME focus entered
-}
+) { unsafe {
+    // The compositor forgets the state when focus leaves; send it again.
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    text_input_sync(display);
+}}
 
 unsafe extern "C" fn text_input_handle_leave(
-    _data: *mut core::ffi::c_void,
+    data: *mut core::ffi::c_void,
     _text_input: *mut extensions::text_input::zwp_text_input_v3,
     _surface: *mut wl_surface,
-) {
-    // IME focus left
-}
+) { unsafe {
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    if display.ime_preediting {
+        display.ime_preediting = false;
+        display.events.push(WaylandEvent::ImePreedit(String::new(), 0));
+    }
+}}
 
 unsafe extern "C" fn text_input_handle_preedit_string(
     data: *mut core::ffi::c_void,
     _text_input: *mut extensions::text_input::zwp_text_input_v3,
     text: *const core::ffi::c_char,
-    _cursor_begin: core::ffi::c_int,
+    cursor_begin: core::ffi::c_int,
     cursor_end: core::ffi::c_int,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
-    display.external_ime_active = true;
     let preedit = if text.is_null() {
         String::new()
     } else {
-        core::ffi::CStr::from_ptr(text)
-            .to_str()
-            .unwrap_or("")
-            .to_string()
+        core::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
     };
-    display.events.push(WaylandEvent::ImePreedit(preedit, cursor_end as usize));
-}
+    display.ime_pending_preedit = Some((preedit, cursor_begin, cursor_end));
+}}
 
 unsafe extern "C" fn text_input_handle_commit_string(
     data: *mut core::ffi::c_void,
     _text_input: *mut extensions::text_input::zwp_text_input_v3,
     text: *const core::ffi::c_char,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
-    display.external_ime_active = true;
-    let commit = if text.is_null() {
-        None
-    } else {
-        let s = core::ffi::CStr::from_ptr(text)
-            .to_str()
-            .unwrap_or("")
-            .to_string();
-        if s.is_empty() { None } else { Some(s) }
-    };
-    display.events.push(WaylandEvent::ImeCommit(commit));
-}
+    if !text.is_null() {
+        display.ime_pending_commit =
+            Some(core::ffi::CStr::from_ptr(text).to_string_lossy().into_owned());
+    }
+}}
 
 unsafe extern "C" fn text_input_handle_delete_surrounding_text(
     _data: *mut core::ffi::c_void,
@@ -1125,22 +1127,105 @@ unsafe extern "C" fn text_input_handle_delete_surrounding_text(
     _before_length: core::ffi::c_uint,
     _after_length: core::ffi::c_uint,
 ) {
-    // We don't track surrounding text
+    // Surrounding text is not sent, so input methods have nothing to delete.
 }
 
 unsafe extern "C" fn text_input_handle_done(
     data: *mut core::ffi::c_void,
     _text_input: *mut extensions::text_input::zwp_text_input_v3,
     _serial: core::ffi::c_uint,
-) {
+) { unsafe {
+    // Apply the batch in protocol order: commit, then the new preedit. A
+    // batch without preedit_string clears the preedit.
     let display: &mut WaylandPayload = &mut *(data as *mut _);
-    if !display.text_input.is_null() {
-        wl_request!(
-            display.client,
-            display.text_input,
-            extensions::text_input::zwp_text_input_v3::commit
-        );
+    if let Some(commit) = display.ime_pending_commit.take() {
+        display.events.push(WaylandEvent::ImeCommit(Some(commit)));
     }
+    let (preedit, begin, end) = display
+        .ime_pending_preedit
+        .take()
+        .unwrap_or_else(|| (String::new(), -1, -1));
+    // Byte offsets; -1 hides the caret, so put it at the end.
+    let caret = if begin < 0 || end < 0 {
+        preedit.len()
+    } else {
+        end as usize
+    };
+    let caret = crate::text_input::byte_to_utf16(&preedit, caret);
+    if !preedit.is_empty() || display.ime_preediting {
+        display.ime_preediting = !preedit.is_empty();
+        display.events.push(WaylandEvent::ImePreedit(preedit, caret));
+    }
+}}
+
+/// Send the session's enable state, content type, and caret rectangle.
+unsafe fn text_input_sync(display: &mut WaylandPayload) { unsafe {
+    use extensions::text_input::zwp_text_input_v3 as ti;
+    if display.text_input.is_null() {
+        return;
+    }
+    let config = crate::text_input::session().filter(|config| !config.read_only);
+    match config {
+        Some(config) => {
+            let (hint, purpose) = content_type(&config);
+            wl_request!(display.client, display.text_input, ti::enable);
+            wl_request!(display.client, display.text_input, ti::set_content_type, hint, purpose);
+            let scale = crate::native_display().lock().unwrap().dpi_scale.max(1.);
+            let (x, y, w, h) = display.ime_rect;
+            wl_request!(
+                display.client,
+                display.text_input,
+                ti::set_cursor_rectangle,
+                (x / scale).round() as i32,
+                (y / scale).round() as i32,
+                (w / scale).round().max(1.) as i32,
+                (h / scale).round().max(1.) as i32
+            );
+        }
+        None => {
+            wl_request!(display.client, display.text_input, ti::disable);
+        }
+    }
+    wl_request!(display.client, display.text_input, ti::commit);
+}}
+
+/// zwp_text_input_v3 content hint flags and purpose for a session.
+fn content_type(config: &crate::TextInputConfig) -> (u32, u32) {
+    use crate::{TextInputCapitalization as C, TextInputKind as K};
+    const COMPLETION: u32 = 0x1;
+    const SPELLCHECK: u32 = 0x2;
+    const AUTO_CAPITALIZATION: u32 = 0x4;
+    const UPPERCASE: u32 = 0x10;
+    const TITLECASE: u32 = 0x20;
+    const HIDDEN_TEXT: u32 = 0x40;
+    const SENSITIVE_DATA: u32 = 0x80;
+    const MULTILINE: u32 = 0x200;
+    let mut hint = match config.capitalization {
+        C::None => 0,
+        C::Characters => UPPERCASE,
+        C::Words => TITLECASE,
+        C::Sentences => AUTO_CAPITALIZATION,
+    };
+    if config.autocorrect {
+        hint |= COMPLETION | SPELLCHECK;
+    }
+    let purpose = match config.kind {
+        K::Text | K::Search => 0,
+        K::Multiline => {
+            hint |= MULTILINE;
+            0
+        }
+        K::Number => 2,
+        K::Decimal => 3,
+        K::Phone => 4,
+        K::Url => 5,
+        K::Email => 6,
+        K::Password => {
+            hint = HIDDEN_TEXT | SENSITIVE_DATA;
+            8
+        }
+    };
+    (hint, purpose)
 }
 
 unsafe extern "C" fn registry_add_object(
@@ -1149,7 +1234,7 @@ unsafe extern "C" fn registry_add_object(
     name: u32,
     interface: *const ::core::ffi::c_char,
     version: u32,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
 
     let interface = std::ffi::CStr::from_ptr(interface).to_str().unwrap();
@@ -1292,13 +1377,13 @@ unsafe extern "C" fn registry_add_object(
 
         _ => {}
     }
-}
+}}
 
 unsafe extern "C" fn xdg_wm_base_handle_ping(
     data: *mut std::ffi::c_void,
     toplevel: *mut extensions::xdg_shell::xdg_wm_base,
     serial: u32,
-) {
+) { unsafe {
     assert!(!data.is_null());
     let payload: &mut WaylandPayload = &mut *(data as *mut _);
 
@@ -1308,13 +1393,13 @@ unsafe extern "C" fn xdg_wm_base_handle_ping(
         extensions::xdg_shell::xdg_wm_base::pong,
         serial
     );
-}
+}}
 
 unsafe extern "C" fn data_device_handle_data_offer(
     data: *mut ::core::ffi::c_void,
     data_device: *mut wl_data_device,
     data_offer: *mut wl_data_offer,
-) {
+) { unsafe {
     DATA_OFFER_LISTENER.source_actions = drag_n_drop::data_offer_handle_source_actions;
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     assert_eq!(data_device, display.data_device);
@@ -1323,7 +1408,7 @@ unsafe extern "C" fn data_device_handle_data_offer(
         &DATA_OFFER_LISTENER as *const _ as _,
         data,
     );
-}
+}}
 
 pub fn run<F>(conf: &crate::conf::Conf, f: &mut Option<F>) -> Option<()>
 where
@@ -1394,7 +1479,10 @@ where
             xkb_compose_table,
             xkb_compose_state,
             compose_preediting: false,
-            external_ime_active: false,
+            ime_preediting: false,
+            ime_pending_preedit: None,
+            ime_pending_commit: None,
+            ime_rect: (0., 0., 0., 0.),
             egl_window: std::ptr::null_mut(),
             keyboard: std::ptr::null_mut(),
             touch: std::ptr::null_mut(),
@@ -1553,48 +1641,23 @@ where
                             .pointer_context
                             .set_cursor(&mut display.client, cursor_visible.then_some(cursor_icon));
                     }
-                    Request::SetImeEnabled(enabled) => {
-                        if !enabled {
-                            display.external_ime_active = false;
-                        }
-                        if !display.text_input.is_null() {
-                            if enabled {
-                                wl_request!(
-                                    display.client,
-                                    display.text_input,
-                                    extensions::text_input::zwp_text_input_v3::enable
-                                );
-                            } else {
-                                wl_request!(
-                                    display.client,
-                                    display.text_input,
-                                    extensions::text_input::zwp_text_input_v3::disable
-                                );
-                            }
-                            wl_request!(
-                                display.client,
-                                display.text_input,
-                                extensions::text_input::zwp_text_input_v3::commit
-                            );
+                    Request::StartTextInput(_) | Request::StopTextInput => {
+                        // The session itself is read from crate::text_input.
+                        text_input_sync(&mut display);
+                        if crate::text_input::session().is_none() && display.ime_preediting {
+                            display.ime_preediting = false;
+                            display.events.push(WaylandEvent::ImePreedit(String::new(), 0));
                         }
                     }
-                    Request::SetImePosition { x, y } => {
-                        if !display.text_input.is_null() {
-                            wl_request!(
-                                display.client,
-                                display.text_input,
-                                extensions::text_input::zwp_text_input_v3::set_cursor_rectangle,
-                                x,
-                                y,
-                                0,
-                                0
-                            );
-                            wl_request!(
-                                display.client,
-                                display.text_input,
-                                extensions::text_input::zwp_text_input_v3::commit
-                            );
+                    Request::SetTextInputRect { x, y, w, h }
+                        if display.ime_rect != (x, y, w, h) => {
+                            display.ime_rect = (x, y, w, h);
+                            if crate::text_input::session().is_some() {
+                                text_input_sync(&mut display);
+                            }
                         }
+                    Request::OpenFilePicker(picker) => {
+                        crate::native::linux_file_picker::open(picker)
                     }
                     // TODO: implement the other events
                     _ => (),
@@ -1603,8 +1666,16 @@ where
 
             // If `blocking_event_loop` is set but an update is requested, we should still poll the
             // new events but continue without blocking
-            let blocking = conf.platform.blocking_event_loop && !display.update_requested;
+            // While a picker is open, poll: it hands its files over from a
+            // thread of its own.
+            let picking = crate::native::picker_open();
+            let blocking = conf.platform.blocking_event_loop && !display.update_requested && !picking;
             display.poll_new_event(blocking);
+            if crate::native::announce_picked_files(&mut *event_handler) {
+                display.update_requested = true;
+            } else if picking && conf.platform.blocking_event_loop && !display.update_requested {
+                std::thread::sleep(Duration::from_millis(16));
+            }
 
             for event in display.events.drain(..) {
                 match event {
@@ -1618,12 +1689,12 @@ where
                         event_handler.char_event(chr, keymods, repeat)
                     }
                     WaylandEvent::PointerEnter(InputPosition { x, y, scale }) => {
-                        event_handler.input_event_dpi_scale(scale);
+                        event_handler.input_event_dpi_scale(scale * crate::window::content_scale());
                         event_handler.mouse_enter_event(MouseButton::Unknown, x, y)
                     }
                     WaylandEvent::PointerLeave => event_handler.mouse_leave_event(),
                     WaylandEvent::PointerMotion(InputPosition { x, y, scale }) => {
-                        event_handler.input_event_dpi_scale(scale);
+                        event_handler.input_event_dpi_scale(scale * crate::window::content_scale());
                         event_handler.mouse_motion_event(x, y);
                     }
                     WaylandEvent::RawMotion(dx, dy) => {
@@ -1631,16 +1702,16 @@ where
                     }
                     WaylandEvent::PointerButton(button, state, InputPosition { x, y, scale }) => {
                         if state {
-                            event_handler.input_event_dpi_scale(scale);
+                            event_handler.input_event_dpi_scale(scale * crate::window::content_scale());
                             event_handler.mouse_button_down_event(button, x, y);
                         } else {
-                            event_handler.input_event_dpi_scale(scale);
+                            event_handler.input_event_dpi_scale(scale * crate::window::content_scale());
                             event_handler.mouse_button_up_event(button, x, y);
                         }
                     }
                     WaylandEvent::PointerAxis(x, y) => event_handler.mouse_wheel_event(x, y),
                     WaylandEvent::Touch(phase, id, InputPosition { x, y, scale }, time) => {
-                        event_handler.input_event_dpi_scale(scale);
+                        event_handler.input_event_dpi_scale(scale * crate::window::content_scale());
                         event_handler.touch_event(phase, id, x, y, time)
                     }
                     WaylandEvent::Resize(width, height) => {
@@ -1659,18 +1730,12 @@ where
                     WaylandEvent::ImeCommit(text) => {
                         event_handler.on_ime_commit(text.as_deref());
                     }
-                    WaylandEvent::FilesDropped(filenames) => {
-                        let mut d = crate::native_display().try_lock().unwrap();
-                        d.dropped_files = Default::default();
-                        for filename in filenames.lines() {
-                            let path = std::path::PathBuf::from(filename);
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                d.dropped_files.paths.push(path);
-                                d.dropped_files.bytes.push(bytes);
-                            }
-                        }
-                        // drop d since files_dropped_event is likely to need access to it
-                        drop(d);
+                    WaylandEvent::FilesDropped(filenames, (x, y)) => {
+                        let scale = crate::native_display().lock().unwrap().dpi_scale;
+                        crate::native::take_dropped_files(
+                            crate::native::uri_list_paths(&filenames),
+                            Some((x * scale, y * scale)),
+                        );
                         event_handler.files_dropped_event();
                     }
                 }

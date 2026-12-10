@@ -16,17 +16,17 @@ pub use ndk_sys;
 
 pub mod ndk_utils;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn JNI_OnLoad(
     vm: *mut ndk_sys::JavaVM,
     _: std::ffi::c_void,
-) -> ndk_sys::jint {
+) -> ndk_sys::jint { unsafe {
     VM = vm as *mut _ as _;
 
     ndk_sys::JNI_VERSION_1_6 as _
-}
+}}
 
-extern "C" {
+unsafe extern "C" {
     fn quad_main();
 }
 
@@ -79,56 +79,73 @@ enum Message {
         composing_end: Option<usize>,
         element_id: u64,
     },
-    ImeAction(i32),
+    ImeAction {
+        code: i32,
+        session: u64,
+    },
+    /// Soft keyboard frame in surface pixels.
+    Keyboard {
+        visible: bool,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    /// A file picker closed; its files are with `finish_picking`.
+    FilesPicked,
     Request(crate::native::Request),
 }
 unsafe impl Send for Message {}
 
 thread_local! {
-    static MESSAGES_TX: RefCell<Option<mpsc::Sender<Message>>> = RefCell::new(None);
+    static MESSAGES_TX: RefCell<Option<mpsc::Sender<Message>>> = const { RefCell::new(None) };
 }
 
+/// Sends `message` to the render thread. Once that thread has ended (the
+/// app panicked, or quit while the activity still delivers input), the
+/// message is dropped: panicking here would take the UI thread down too.
 fn send_message(message: Message) {
     MESSAGES_TX.with(|tx| {
-        let mut tx = tx.borrow_mut();
-        tx.as_mut().unwrap().send(message).unwrap();
+        if let Some(tx) = tx.borrow_mut().as_mut() {
+            let _ = tx.send(message);
+        }
     })
 }
 
 pub static mut ACTIVITY: ndk_sys::jobject = std::ptr::null_mut();
 static mut VM: *mut ndk_sys::JavaVM = std::ptr::null_mut();
 
-pub unsafe fn console_debug(msg: *const ::core::ffi::c_char) {
+pub unsafe fn console_debug(msg: *const ::core::ffi::c_char) { unsafe {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_DEBUG as _,
-        b"SAPP\0".as_ptr() as _,
+        c"SAPP".as_ptr() as _,
         msg,
     );
-}
+}}
 
-pub unsafe fn console_info(msg: *const ::core::ffi::c_char) {
+pub unsafe fn console_info(msg: *const ::core::ffi::c_char) { unsafe {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_INFO as _,
-        b"SAPP\0".as_ptr() as _,
+        c"SAPP".as_ptr() as _,
         msg,
     );
-}
+}}
 
-pub unsafe fn console_warn(msg: *const ::core::ffi::c_char) {
+pub unsafe fn console_warn(msg: *const ::core::ffi::c_char) { unsafe {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_WARN as _,
-        b"SAPP\0".as_ptr() as _,
+        c"SAPP".as_ptr() as _,
         msg,
     );
-}
+}}
 
-pub unsafe fn console_error(msg: *const ::core::ffi::c_char) {
+pub unsafe fn console_error(msg: *const ::core::ffi::c_char) { unsafe {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_ERROR as _,
-        b"SAPP\0".as_ptr() as _,
+        c"SAPP".as_ptr() as _,
         msg,
     );
-}
+}}
 
 // fn log_info(message: &str) {
 //     use std::ffi::CString;
@@ -153,7 +170,7 @@ struct MainThreadState {
 }
 
 impl MainThreadState {
-    unsafe fn destroy_surface(&mut self) {
+    unsafe fn destroy_surface(&mut self) { unsafe {
         (self.libegl.eglMakeCurrent)(
             self.egl_display,
             std::ptr::null_mut(),
@@ -162,14 +179,14 @@ impl MainThreadState {
         );
         (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
         self.surface = std::ptr::null_mut();
-    }
+    }}
 
-    unsafe fn update_surface(&mut self, window: *mut ndk_sys::ANativeWindow) {
+    unsafe fn update_surface(&mut self, window: *mut ndk_sys::ANativeWindow) { unsafe {
         if !self.window.is_null() {
             ndk_sys::ANativeWindow_release(self.window);
         }
         self.window = window;
-        if self.surface.is_null() == false {
+        if !self.surface.is_null() {
             self.destroy_surface();
         }
 
@@ -190,7 +207,7 @@ impl MainThreadState {
         );
 
         assert!(res != 0);
-    }
+    }}
 
     fn process_message(&mut self, msg: Message) {
         match msg {
@@ -252,11 +269,33 @@ impl MainThreadState {
                 self.event_handler.on_ime_commit(text.as_deref());
             }
             Message::ImeStateChanged { text, selection_start, selection_end, composing_start, composing_end, element_id } => {
-                self.event_handler.on_ime_state_changed(&text, selection_start, selection_end, composing_start, composing_end, element_id);
+                // The UI thread may still report edits of the previous field
+                // after the application focused another one.
+                if element_id == crate::text_input::session_id() {
+                    self.event_handler.on_ime_state_changed(&text, selection_start, selection_end, composing_start, composing_end, element_id);
+                }
             }
-            Message::ImeAction(_action_code) => {
-                self.event_handler.key_down_event(KeyCode::Enter, self.keymods, false);
-                self.event_handler.key_up_event(KeyCode::Enter, self.keymods);
+            Message::ImeAction { code, session } => {
+                if session != crate::text_input::session_id() {
+                    return;
+                }
+                // android.view.inputmethod.EditorInfo action codes.
+                use crate::TextInputAction as A;
+                let action = match code {
+                    2 => A::Go,
+                    3 => A::Search,
+                    4 => A::Send,
+                    5 => A::Next,
+                    6 => A::Done,
+                    7 => A::Previous,
+                    _ => crate::text_input::session()
+                        .map_or(A::Done, |config| config.resolved_action()),
+                };
+                self.event_handler.text_input_action_event(action);
+            }
+            Message::Keyboard { visible, x, y, w, h } => {
+                self.event_handler
+                    .soft_keyboard_event(visible, x as f32, y as f32, w as f32, h as f32);
             }
             Message::Pause => self.event_handler.window_minimized_event(),
             Message::Resume => {
@@ -273,6 +312,11 @@ impl MainThreadState {
                 self.quit = true;
                 self.event_handler.quit_requested_event()
             }
+            Message::FilesPicked => {
+                if crate::native::announce_picked_files(&mut *self.event_handler) {
+                    self.update_requested = true;
+                }
+            }
             Message::Request(req) => self.process_request(req),
         }
     }
@@ -280,7 +324,7 @@ impl MainThreadState {
     fn frame(&mut self) {
         self.event_handler.update();
 
-        if self.surface.is_null() == false {
+        if !self.surface.is_null() {
             self.update_requested = false;
             self.event_handler.draw();
 
@@ -308,39 +352,84 @@ impl MainThreadState {
                 let env = attach_jni_env();
                 ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
             },
-            UpdateTextInputState {
-                text,
-                selection_start,
-                selection_end,
-                is_password,
-                is_multiline,
-                element_id,
-                max_length,
-            } => unsafe {
+            StartTextInput(config) => unsafe {
                 let env = attach_jni_env();
-                let c_text = std::ffi::CString::new(text).unwrap_or_default();
-                let text_jstring = (**env).NewStringUTF.unwrap()(env, c_text.as_ptr());
                 ndk_utils::call_void_method!(
                     env,
                     ACTIVITY,
-                    "updateTextInputState",
-                    "(Ljava/lang/String;IIZZJI)V",
-                    text_jstring,
-                    selection_start as i32,
-                    selection_end as i32,
-                    is_password as i32,
-                    is_multiline as i32,
-                    element_id as i64,
-                    max_length as i32
+                    "startTextInput",
+                    "(IIZIZJ)V",
+                    config.kind as i32,
+                    config.action as i32,
+                    config.autocorrect as i32,
+                    config.capitalization as i32,
+                    config.read_only as i32,
+                    crate::text_input::session_id() as ndk_sys::jlong
                 );
-                (**env).DeleteLocalRef.unwrap()(env, text_jstring);
             },
-            SetImePosition { .. } => {
-                // IME position control not applicable on Android
-            }
-            SetImeEnabled(..) => {
-                // IME enable/disable not applicable on Android
-            }
+            StopTextInput => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "stopTextInput", "()V");
+            },
+            SetTextInputState(state) => unsafe {
+                let env = attach_jni_env();
+                let text = new_jstring(env, &state.text);
+                ndk_utils::call_void_method!(
+                    env,
+                    ACTIVITY,
+                    "setTextInputState",
+                    "(Ljava/lang/String;IIII)V",
+                    text,
+                    state.selection_start,
+                    state.selection_end,
+                    state.composing_start,
+                    state.composing_end
+                );
+                (**env).DeleteLocalRef.unwrap()(env, text);
+            },
+            SetTextInputRect { .. } => {}
+            ShowTextMenu { x, y, w, h } => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(
+                    env,
+                    ACTIVITY,
+                    "showTextMenu",
+                    "(IIII)V",
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    w.ceil().max(1.) as i32,
+                    h.ceil().max(1.) as i32
+                );
+            },
+            HideTextMenu => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "hideTextMenu", "()V");
+            },
+            HapticFeedback(kind) => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "hapticFeedback", "(I)V", kind as i32);
+            },
+            SetOrientation(orientation) => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "setOrientation", "(I)V", orientation as i32);
+            },
+            OpenFilePicker(picker) => unsafe {
+                let env = attach_jni_env();
+                let mime_types = new_jstring(env, &picker.kind.mime_types().join(","));
+                let extensions = new_jstring(env, &picker.extensions.join(","));
+                ndk_utils::call_void_method!(
+                    env,
+                    ACTIVITY,
+                    "openFilePicker",
+                    "(Ljava/lang/String;Ljava/lang/String;ZZ)V",
+                    mime_types,
+                    extensions,
+                    picker.kind.is_media() as i32,
+                    picker.multiple as i32
+                );
+                (**env).DeleteLocalRef.unwrap()(env, mime_types);
+                (**env).DeleteLocalRef.unwrap()(env, extensions);
+            },
             _ => {}
         }
     }
@@ -367,7 +456,7 @@ impl MainThreadState {
 /// TODO: Figure how to get into the thread destructor to correctly call Detach
 /// TODO: (this should be a GH issue)
 /// TODO: for reference - grep for "pthread_setspecific" in SDL2 sources, SDL fixed it!
-pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv {
+pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv { unsafe {
     let mut env: *mut ndk_sys::JNIEnv = std::ptr::null_mut();
     let attach_current_thread = (**VM).AttachCurrentThread.unwrap();
 
@@ -375,12 +464,18 @@ pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv {
     assert!(res == 0);
 
     env
-}
+}}
 
 pub struct AndroidClipboard {}
 impl AndroidClipboard {
     pub fn new() -> AndroidClipboard {
         AndroidClipboard {}
+    }
+}
+
+impl Default for AndroidClipboard {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl crate::native::Clipboard for AndroidClipboard {
@@ -398,18 +493,16 @@ impl crate::native::Clipboard for AndroidClipboard {
                 return None;
             }
 
-            let text = ndk_utils::get_utf_str!(env, text);
-            Some(text)
+            let result = jstring_to_string(env, text);
+            (**env).DeleteLocalRef.unwrap()(env, text);
+            result
         }
     }
 
     fn set(&mut self, data: &str) {
-        let data = std::ffi::CString::new(data).unwrap();
         unsafe {
             let env = attach_jni_env();
-
-            let new_string_utf = (**env).NewStringUTF.unwrap();
-            let jtext = new_string_utf(env, data.as_ptr());
+            let jtext = new_jstring(env, data);
 
             ndk_utils::call_void_method!(
                 env,
@@ -418,6 +511,7 @@ impl crate::native::Clipboard for AndroidClipboard {
                 "(Ljava/lang/String;)V",
                 jtext
             );
+            (**env).DeleteLocalRef.unwrap()(env, jtext);
         }
     }
 }
@@ -425,7 +519,7 @@ impl crate::native::Clipboard for AndroidClipboard {
 pub unsafe fn run<F>(conf: crate::conf::Conf, f: F)
 where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
-{
+{ unsafe {
     if conf.platform.android_panic_hook {
         use std::ffi::CString;
         use std::panic;
@@ -456,6 +550,7 @@ where
     MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx2));
 
     thread::spawn(move || {
+        let _ = &f;
         let mut libegl = LibEgl::try_load().expect("Cant load LibEGL");
 
         // skip all the messages until android will be able to actually open a window
@@ -463,19 +558,13 @@ where
         // sometimes before launching an app android will show a permission dialog
         // it is important to create GL context only after a first SurfaceChanged
         let window = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceCreated { window }) => {
-                    break 'a window;
-                }
-                _ => {}
+            if let Ok(Message::SurfaceCreated { window }) = rx.try_recv() {
+                break 'a window;
             }
         };
         let (screen_width, screen_height) = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceChanged { width, height }) => {
-                    break 'a (width as f32, height as f32);
-                }
-                _ => {}
+            if let Ok(Message::SurfaceChanged { width, height }) = rx.try_recv() {
+                break 'a (width as f32, height as f32);
             }
         };
 
@@ -507,9 +596,29 @@ where
         }
 
         let clipboard = Box::new(AndroidClipboard::new());
-        let tx_fn = Box::new(move |req| tx.send(Message::Request(req)).unwrap());
+        let tx_fn = Box::new(move |req| match req {
+            // Turn at once rather than after the frame that asked: the
+            // frame may be a long one (building a whole screen).
+            crate::native::Request::SetOrientation(orientation) => {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "setOrientation", "(I)V", orientation as i32);
+            }
+            req => {
+                let _ = tx.send(Message::Request(req));
+            }
+        });
+        // With high_dpi, one logical pixel is one density-independent pixel
+        // (DisplayMetrics.density physical pixels), as in native Android UI.
+        let dpi_scale = if conf.high_dpi {
+            let env = attach_jni_env();
+            let milli = ndk_utils::call_int_method!(env, ACTIVITY, "getDisplayDensityMilli", "()I");
+            if milli > 0 { milli as f32 / 1000. } else { 1. }
+        } else {
+            1.
+        };
         crate::set_or_replace_display(NativeDisplayData {
             high_dpi: conf.high_dpi,
+            dpi_scale,
             blocking_event_loop: conf.platform.blocking_event_loop,
             ..NativeDisplayData::new(screen_width as _, screen_height as _, tx_fn, clipboard)
         });
@@ -563,6 +672,16 @@ where
                 s.frame();
             }
 
+            // order_quit() closes the activity; Destroy then ends this loop.
+            let quit_ordered = {
+                let mut d = crate::native_display().lock().unwrap();
+                std::mem::replace(&mut d.quit_ordered, false)
+            };
+            if quit_ordered {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "quitApp", "()V");
+            }
+
             thread::yield_now();
         }
 
@@ -576,7 +695,7 @@ where
         (s.libegl.eglDestroyContext)(s.egl_display, s.egl_context);
         (s.libegl.eglTerminate)(s.egl_display);
     });
-}
+}}
 
 /// Adds a call to Receiver as if there was a `.recv_timeout_opt(timeout)`
 /// where the `timeout` arg is optional.
@@ -591,54 +710,54 @@ fn rx_recv<T>(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn jni_on_load(vm: *mut std::ffi::c_void) {
     unsafe {
         VM = vm as _;
     }
 }
 
-unsafe fn create_native_window(surface: ndk_sys::jobject) -> *mut ndk_sys::ANativeWindow {
+unsafe fn create_native_window(surface: ndk_sys::jobject) -> *mut ndk_sys::ANativeWindow { unsafe {
     let env = attach_jni_env();
 
     ndk_sys::ANativeWindow_fromSurface(env, surface)
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_initializeContext(
-    env: *mut ndk_sys::JNIEnv,
+    _env: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
     activity: ndk_sys::jobject,
-) {
+) { unsafe {
     let env = attach_jni_env();
     let activity_ref = (**env).NewGlobalRef.unwrap()(env, activity);
-    ndk_context::initialize_android_context(std::mem::transmute(VM), activity_ref as _);
+    ndk_context::initialize_android_context(VM as *mut std::ffi::c_void, activity_ref as _);
 
-    let mut env = unsafe { jni::JNIEnv::from_raw(env as *mut jni::sys::JNIEnv).unwrap() };
-    let context = unsafe { jni::objects::JObject::from_raw(activity as jni::sys::jobject) };
+    let mut env = jni::JNIEnv::from_raw(env as *mut jni::sys::JNIEnv).unwrap();
+    let context = jni::objects::JObject::from_raw(activity as jni::sys::jobject);
     let _ = rustls_platform_verifier::android::init_with_env(&mut env, context);
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_releaseContext(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
-) {
+) { unsafe {
     ndk_context::release_android_context();
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnCreate(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
     activity: ndk_sys::jobject,
-) {
+) { unsafe {
     let env = attach_jni_env();
     ACTIVITY = (**env).NewGlobalRef.unwrap()(env, activity);
     quad_main();
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnResume(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -646,7 +765,7 @@ unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnResume(
     send_message(Message::Resume);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnPause(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -654,7 +773,7 @@ unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnPause(
     send_message(Message::Pause);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnDestroy(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -662,7 +781,7 @@ unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnDestroy(
     send_message(Message::Destroy);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceCreated(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -672,7 +791,7 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceCreated(
     send_message(Message::SurfaceCreated { window });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceDestroyed(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -680,7 +799,7 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceDestroyed(
     send_message(Message::SurfaceDestroyed);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceChanged(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -694,7 +813,7 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceChanged(
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnTouch(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -715,13 +834,13 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnTouch(
     send_message(Message::Touch {
         phase,
         touch_id: touch_id as _,
-        x: x as f32,
-        y: y as f32,
+        x,
+        y,
         time: time as u64,
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnKeyDown(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -732,7 +851,7 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnKeyDown(
     send_message(Message::KeyDown { keycode });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnKeyUp(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -743,7 +862,7 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnKeyUp(
     send_message(Message::KeyUp { keycode });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnCharacter(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
@@ -754,31 +873,31 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnCharacter(
     });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImePreedit(
     env: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
     text: ndk_sys::jstring,
-) {
+) { unsafe {
     let s = jstring_to_string(env, text).unwrap_or_default();
     send_message(Message::ImePreedit(s));
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeCommit(
     env: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
     text: ndk_sys::jstring,
-) {
+) { unsafe {
     let s = if text.is_null() {
         None
     } else {
         jstring_to_string(env, text)
     };
     send_message(Message::ImeCommit(s));
-}
+}}
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeStateChanged(
     env: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jclass,
@@ -788,7 +907,7 @@ pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeStateChanged(
     composing_start: ndk_sys::jint,
     composing_end: ndk_sys::jint,
     element_id: ndk_sys::jlong,
-) {
+) { unsafe {
     let s = jstring_to_string(env, text).unwrap_or_default();
     let sel_start = if selection_start >= 0 { selection_start as usize } else { 0 };
     let sel_end = if selection_end >= 0 { selection_end as usize } else { 0 };
@@ -800,38 +919,95 @@ pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeStateChanged(
         composing_end: if composing_end >= 0 { Some(composing_end as usize) } else { None },
         element_id: element_id as u64,
     });
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnKeyboard(
+    _: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jclass,
+    visible: ndk_sys::jboolean,
+    x: ndk_sys::jint,
+    y: ndk_sys::jint,
+    w: ndk_sys::jint,
+    h: ndk_sys::jint,
+) {
+    send_message(Message::Keyboard {
+        visible: visible != 0,
+        x,
+        y,
+        w,
+        h,
+    });
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeAction(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jclass,
     action_code: ndk_sys::jint,
+    session: ndk_sys::jlong,
 ) {
-    send_message(Message::ImeAction(action_code as i32));
+    send_message(Message::ImeAction {
+        code: action_code,
+        session: session as u64,
+    });
 }
 
-unsafe fn jstring_to_string(env: *mut ndk_sys::JNIEnv, jstr: ndk_sys::jstring) -> Option<String> {
+/// The file picker closed: `paths` are copies in the app's cache, `names`
+/// what the person saw.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_filesPicked(
+    env: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jclass,
+    paths: ndk_sys::jobjectArray,
+    names: ndk_sys::jobjectArray,
+) { unsafe {
+    let element = |array: ndk_sys::jobjectArray, index: ndk_sys::jsize| {
+        let text = (**env).GetObjectArrayElement.unwrap()(env, array, index);
+        let string = jstring_to_string(env, text as ndk_sys::jstring);
+        (**env).DeleteLocalRef.unwrap()(env, text);
+        string
+    };
+    let count = (**env).GetArrayLength.unwrap()(env, paths);
+    let files = (0..count)
+        .filter_map(|index| {
+            let path = std::path::PathBuf::from(element(paths, index)?);
+            let name = element(names, index).unwrap_or_default();
+            Some(crate::file_picker::PickedFile {
+                name,
+                path: Some(path),
+                bytes: None,
+            })
+        })
+        .collect();
+    crate::native::finish_picking(files);
+    send_message(Message::FilesPicked);
+}}
+
+unsafe fn jstring_to_string(env: *mut ndk_sys::JNIEnv, jstr: ndk_sys::jstring) -> Option<String> { unsafe {
     if jstr.is_null() {
         return None;
     }
-    let get_string_utf_chars = (**env).GetStringUTFChars.unwrap();
-    let release_string_utf_chars = (**env).ReleaseStringUTFChars.unwrap();
-    let chars = get_string_utf_chars(env, jstr, std::ptr::null_mut());
+    let len = (**env).GetStringLength.unwrap()(env, jstr);
+    let chars = (**env).GetStringChars.unwrap()(env, jstr, std::ptr::null_mut());
     if chars.is_null() {
         return None;
     }
-    let s = std::ffi::CStr::from_ptr(chars)
-        .to_str()
-        .ok()
-        .map(|s| s.to_string());
-    release_string_utf_chars(env, jstr, chars);
-    s
-}
+    let units = std::slice::from_raw_parts(chars, len.max(0) as usize);
+    let s = String::from_utf16_lossy(units);
+    (**env).ReleaseStringChars.unwrap()(env, jstr, chars);
+    Some(s)
+}}
 
-unsafe fn set_full_screen(env: *mut ndk_sys::JNIEnv, fullscreen: bool) {
+/// A new local reference to a Java string with `text`'s contents.
+pub(crate) unsafe fn new_jstring(env: *mut ndk_sys::JNIEnv, text: &str) -> ndk_sys::jstring { unsafe {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    (**env).NewString.unwrap()(env, units.as_ptr(), units.len() as ndk_sys::jsize)
+}}
+
+unsafe fn set_full_screen(env: *mut ndk_sys::JNIEnv, fullscreen: bool) { unsafe {
     ndk_utils::call_void_method!(env, ACTIVITY, "setFullScreen", "(Z)V", fullscreen as i32);
-}
+}}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -843,39 +1019,45 @@ pub struct android_asset {
 // According to documentation, AAssetManager_fromJava is as available as an
 // AAssetManager_open, which was used before
 // For some reason it is missing fron ndk_sys binding
-extern "C" {
+unsafe extern "C" {
     pub fn AAssetManager_fromJava(
         env: *mut ndk_sys::JNIEnv,
         assetManager: ndk_sys::jobject,
     ) -> *mut ndk_sys::AAssetManager;
 }
 
-pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut android_asset) {
+pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut android_asset) { unsafe {
     let env = attach_jni_env();
 
     let get_method_id = (**env).GetMethodID.unwrap();
     let get_object_class = (**env).GetObjectClass.unwrap();
     let call_object_method = (**env).CallObjectMethod.unwrap();
 
+    let delete_local_ref = (**env).DeleteLocalRef.unwrap();
+
+    let class = get_object_class(env, ACTIVITY);
     let mid = (get_method_id)(
         env,
-        get_object_class(env, ACTIVITY),
-        b"getAssets\0".as_ptr() as _,
-        b"()Landroid/content/res/AssetManager;\0".as_ptr() as _,
+        class,
+        c"getAssets".as_ptr() as _,
+        c"()Landroid/content/res/AssetManager;".as_ptr() as _,
     );
+    delete_local_ref(env, class);
     let asset_manager = (call_object_method)(env, ACTIVITY, mid);
     let mgr = AAssetManager_fromJava(env, asset_manager);
     let asset = ndk_sys::AAssetManager_open(mgr, filepath, ndk_sys::AASSET_MODE_BUFFER as _);
+    delete_local_ref(env, asset_manager);
     if asset.is_null() {
         return;
     }
     let length = ndk_sys::AAsset_getLength64(asset);
-    // TODO: memory leak right here! this buffer would never freed
+    // The caller frees it with `libc::free`.
     let buffer = libc::malloc(length as _);
     if ndk_sys::AAsset_read(asset, buffer, length as _) > 0 {
-        ndk_sys::AAsset_close(asset);
-
         (*out).content_length = length as _;
         (*out).content = buffer as _;
+    } else {
+        libc::free(buffer);
     }
-}
+    ndk_sys::AAsset_close(asset);
+}}

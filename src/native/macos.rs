@@ -45,12 +45,37 @@ pub struct MacosDisplay {
     native_requests: Receiver<Request>,
     update_requested: bool,
     last_paint_start_time: Instant,
-    ime_enabled: bool,
-    ime_position: (i32, i32),
+    /// The active text input session, if any.
+    text_input: Option<crate::TextInputConfig>,
+    /// Caret rectangle in physical view pixels (top-left origin).
+    ime_rect: (f32, f32, f32, f32),
     marked_text: String,
+    /// Selection inside the marked text, from `setMarkedText`.
+    marked_selection: NSRange,
 }
 
 impl MacosDisplay {
+    unsafe fn input_context(&self) -> ObjcId {
+        if self.view == nil {
+            return nil;
+        }
+        let input_context: ObjcId = msg_send![self.view, inputContext];
+        if input_context != nil {
+            input_context
+        } else {
+            msg_send![class!(NSTextInputContext), currentInputContext]
+        }
+    }
+
+    fn clear_marked_text(&mut self) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            if let Some(event_handler) = self.context() {
+                event_handler.on_ime_preedit("", 0);
+            }
+        }
+    }
+
     fn set_cursor_grab(&mut self, window: *mut Object, grab: bool) {
         if grab == self.cursor_grabbed {
             return;
@@ -271,45 +296,102 @@ impl MacosDisplay {
             ShowKeyboard(..) => {
                 // Not applicable on macOS desktop
             }
-            SetImePosition { x, y } => {
-                self.ime_position = (x, y);
+            SetTextInputRect { x, y, w, h } => {
+                self.ime_rect = (x, y, w, h);
                 unsafe {
-                    let input_context: ObjcId = msg_send![self.view, inputContext];
-                    let current_context: ObjcId = msg_send![class!(NSTextInputContext), currentInputContext];
-                    let ctx = if input_context != nil { input_context } else { current_context };
+                    let ctx = self.input_context();
                     if ctx != nil {
                         let _: () = msg_send![ctx, invalidateCharacterCoordinates];
                     }
                 }
             }
-            SetImeEnabled(enabled) => {
-                self.ime_enabled = enabled;
+            StartTextInput(config) => {
+                self.text_input = Some(config);
+                // Password and read-only fields take keys without composition.
+                let ime = !config.is_secure() && !config.read_only;
                 unsafe {
-                    if enabled && self.window != nil && self.view != nil {
+                    if self.window != nil && self.view != nil {
                         let _: () = msg_send![self.window, makeFirstResponder: self.view];
                     }
-                    let input_context: ObjcId = msg_send![self.view, inputContext];
-                    let current_context: ObjcId = msg_send![class!(NSTextInputContext), currentInputContext];
-                    let ctx = if input_context != nil { input_context } else { current_context };
+                    let ctx = self.input_context();
                     if ctx != nil {
-                        if enabled {
+                        if ime {
                             let _: () = msg_send![ctx, activate];
                             let _: () = msg_send![ctx, invalidateCharacterCoordinates];
                         } else {
-                            let _: () = msg_send![ctx, deactivate];
                             let _: () = msg_send![ctx, discardMarkedText];
+                            let _: () = msg_send![ctx, deactivate];
                         }
                     }
                 }
-                if !enabled && !self.marked_text.is_empty() {
-                    self.marked_text.clear();
-                    if let Some(event_handler) = self.context() {
-                        event_handler.on_ime_preedit("", 0);
-                    }
+                if !ime {
+                    self.clear_marked_text();
                 }
             }
-            UpdateTextInputState { .. } => {}
+            StopTextInput => {
+                self.text_input = None;
+                unsafe {
+                    let ctx = self.input_context();
+                    if ctx != nil {
+                        let _: () = msg_send![ctx, discardMarkedText];
+                    }
+                }
+                self.clear_marked_text();
+            }
+            SetTextInputState(_) => {}
+            // Desktop platforms have no haptics.
+            HapticFeedback(_) => {}
+            // Desktop windows do not rotate.
+            SetOrientation(_) => {}
+            // Desktop text fields use their own context menus.
+            ShowTextMenu { .. } | HideTextMenu => {}
+            OpenFilePicker(picker) => {
+                // Modal: the panel runs the event loop until it closes.
+                let files = unsafe { pick_files(&picker) };
+                crate::native::finish_picking(files);
+                if let Some(event_handler) = self.context() {
+                    crate::native::announce_picked_files(event_handler);
+                }
+                self.update_requested = true;
+            }
         }
+    }
+}
+
+/// Show an `NSOpenPanel` and wait for it to close. Empty when dismissed.
+unsafe fn pick_files(picker: &crate::FilePicker) -> Vec<crate::file_picker::PickedFile> {
+    unsafe {
+        let panel: ObjcId = msg_send![class!(NSOpenPanel), openPanel];
+        if panel == nil {
+            return Vec::new();
+        }
+        let () = msg_send![panel, setCanChooseFiles: YES];
+        let () = msg_send![panel, setCanChooseDirectories: NO];
+        let () = msg_send![panel, setAllowsMultipleSelection: if picker.multiple { YES } else { NO }];
+        let extensions = picker.offered_extensions();
+        if !extensions.is_empty() {
+            let types: ObjcId = msg_send![class!(NSMutableArray), arrayWithCapacity: extensions.len()];
+            for extension in &extensions {
+                let () = msg_send![types, addObject: str_to_nsstring(extension)];
+            }
+            // Deprecated for content types, still honored, and it needs no
+            // UniformTypeIdentifiers.
+            let () = msg_send![panel, setAllowedFileTypes: types];
+        }
+        // NSModalResponseOK
+        let response: isize = msg_send![panel, runModal];
+        if response != 1 {
+            return Vec::new();
+        }
+        let urls: ObjcId = msg_send![panel, URLs];
+        let count: usize = if urls == nil { 0 } else { msg_send![urls, count] };
+        (0..count)
+            .filter_map(|index| {
+                let url: ObjcId = msg_send![urls, objectAtIndex: index];
+                let path: ObjcId = if url == nil { nil } else { msg_send![url, path] };
+                (path != nil).then(|| crate::file_picker::PickedFile::at(nsstring_to_string(path).into()))
+            })
+            .collect()
     }
 }
 
@@ -563,12 +645,12 @@ pub fn define_cocoa_window_delegate() -> *const Class {
     decl.register()
 }
 
-unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> {
+unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> { unsafe {
     mod libc {
         use std::ffi::{c_char, c_int, c_void};
 
         pub const RTLD_LAZY: c_int = 1;
-        extern "C" {
+        unsafe extern "C" {
             pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
             pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
@@ -577,7 +659,7 @@ unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> {
 
     if OPENGL.is_null() {
         OPENGL = libc::dlopen(
-            b"/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL\0".as_ptr() as _,
+            c"/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL".as_ptr() as _,
             libc::RTLD_LAZY,
         );
     }
@@ -588,11 +670,11 @@ unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> {
     if symbol.is_null() {
         return None;
     }
-    Some(unsafe { std::mem::transmute_copy(&symbol) })
-}
+    Some(std::mem::transmute_copy(&symbol))
+}}
 
 // methods for both metal or OPENGL view
-unsafe fn view_base_decl(decl: &mut ClassDecl) {
+unsafe fn view_base_decl(decl: &mut ClassDecl) { unsafe {
     extern "C" fn mouse_moved(this: &Object, _sel: Sel, event: ObjcId) {
         let payload = get_window_payload(this);
 
@@ -744,11 +826,26 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
         }
     }
 
-    extern "C" fn selected_range(_this: &Object, _sel: Sel) -> NSRange {
-        NSRange {
-            location: 0,
-            length: 0,
+    extern "C" fn selected_range(this: &Object, _sel: Sel) -> NSRange {
+        // Only the marked text is exposed, so the selection lives inside it.
+        let payload = get_window_payload(this);
+        if payload.marked_text.is_empty() {
+            NSRange {
+                location: 0,
+                length: 0,
+            }
+        } else {
+            payload.marked_selection
         }
+    }
+
+    extern "C" fn do_command_by_selector(_this: &Object, _sel: Sel, _command: Sel) {
+        // Editing keys already reached the application as key_down events;
+        // the default implementation would beep.
+    }
+
+    extern "C" fn character_index_for_point(_this: &Object, _sel: Sel, _point: NSPoint) -> u64 {
+        u64::MAX // NSNotFound
     }
 
     extern "C" fn set_marked_text(
@@ -769,6 +866,7 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             };
 
             payload.marked_text = text.clone();
+            payload.marked_selection = selected_range;
             if let Some(event_handler) = payload.context() {
                 let cursor_pos = selected_range.location as usize;
                 event_handler.on_ime_preedit(&text, cursor_pos);
@@ -869,14 +967,16 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             if !actual_range.is_null() {
                 *(actual_range as *mut NSRange) = range;
             }
-            let (ime_x, ime_y) = payload.ime_position;
+            let (x, y, w, h) = payload.ime_rect;
 
             let scale = native_display().lock().unwrap().dpi_scale;
             let view_bounds: NSRect = msg_send![this, bounds];
+            let height = (h.max(1.) / scale) as f64;
 
+            // The view is not flipped: convert the top-left caret rectangle.
             let point_in_view = NSPoint {
-                x: (ime_x as f32 / scale) as f64,
-                y: view_bounds.size.height - (ime_y as f32 / scale) as f64,
+                x: (x / scale) as f64,
+                y: view_bounds.size.height - (y / scale) as f64 - height,
             };
 
             let window: ObjcId = {
@@ -901,8 +1001,8 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             let rect_in_window = NSRect {
                 origin: point_in_window,
                 size: NSSize {
-                    width: 0.0,
-                    height: 20.0,
+                    width: (w / scale) as f64,
+                    height,
                 },
             };
 
@@ -950,9 +1050,12 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
                 return NO;
             }
 
+            let location: NSPoint = msg_send![sender, draggingLocation];
+            let position = payload.transform_mouse_point(&location);
             let count: usize = msg_send![urls, count];
             let mut d = native_display().lock().unwrap();
             d.dropped_files = Default::default();
+            d.dropped_files.position = Some(position);
 
             for i in 0..count {
                 let url: ObjcId = msg_send![urls, objectAtIndex: i];
@@ -1205,11 +1308,19 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             as extern "C" fn(&Object, Sel, NSRange, *mut c_void) -> NSRect,
     );
     decl.add_method(
+        sel!(doCommandBySelector:),
+        do_command_by_selector as extern "C" fn(&Object, Sel, Sel),
+    );
+    decl.add_method(
+        sel!(characterIndexForPoint:),
+        character_index_for_point as extern "C" fn(&Object, Sel, NSPoint) -> u64,
+    );
+    decl.add_method(
         sel!(firstRectForCharacterRange:),
         first_rect_for_character_range_single
             as extern "C" fn(&Object, Sel, NSRange) -> NSRect,
     );
-}
+}}
 
 pub fn define_opengl_view_class() -> *const Class {
     extern "C" fn reshape(this: &Object, _sel: Sel) {
@@ -1302,6 +1413,7 @@ pub fn define_metal_view_class() -> *const Class {
     decl.register()
 }
 
+#[allow(clippy::mut_from_ref)]
 fn get_window_payload(this: &Object) -> &mut MacosDisplay {
     unsafe {
         let ptr: *mut c_void = *this.get_ivar("display_ptr");
@@ -1309,7 +1421,7 @@ fn get_window_payload(this: &Object) -> &mut MacosDisplay {
     }
 }
 
-unsafe fn create_metal_view(_: &mut MacosDisplay, sample_count: i32, _: bool) -> ObjcId {
+unsafe fn create_metal_view(_: &mut MacosDisplay, sample_count: i32, _: bool) -> ObjcId { unsafe {
     let mtl_device_obj = MTLCreateSystemDefaultDevice();
     let view_class = define_metal_view_class();
     let view: ObjcId = msg_send![view_class, alloc];
@@ -1325,7 +1437,7 @@ unsafe fn create_metal_view(_: &mut MacosDisplay, sample_count: i32, _: bool) ->
     let () = msg_send![view, setPaused: true];
 
     view
-}
+}}
 
 #[allow(clippy::vec_init_then_push)]
 unsafe fn create_opengl_view(
@@ -1513,11 +1625,11 @@ impl Drop for FramePacer {
     }
 }
 
-unsafe extern "C" fn release_data(info: *mut c_void, _: *const c_void, _: usize) {
+unsafe extern "C" fn release_data(info: *mut c_void, _: *const c_void, _: usize) { unsafe {
     drop(Box::from_raw(info as *mut &[u8]));
-}
+}}
 
-unsafe fn set_icon(ns_app: ObjcId, icon: &Icon) {
+unsafe fn set_icon(ns_app: ObjcId, icon: &Icon) { unsafe {
     let width = 64_usize;
     let height = 64_usize;
     let colors = &icon.big[..];
@@ -1556,7 +1668,7 @@ unsafe fn set_icon(ns_app: ObjcId, icon: &Icon) {
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(rgb);
     CGImageRelease(image);
-}
+}}
 
 /// Initialize the system menu bar for this application
 /// - ns_app: This NSApplication
@@ -1653,220 +1765,226 @@ pub unsafe fn run<F>(conf: crate::conf::Conf, f: F)
 where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let clipboard = Box::new(MacosClipboard);
-    crate::set_display(NativeDisplayData {
-        high_dpi: conf.high_dpi,
-        gfx_api: conf.platform.apple_gfx_api,
-        blocking_event_loop: conf.platform.blocking_event_loop,
-        ..NativeDisplayData::new(conf.window_width, conf.window_height, tx, clipboard)
-    });
-
-    let mut display = MacosDisplay {
-        view: std::ptr::null_mut(),
-        window: std::ptr::null_mut(),
-        gl_context: std::ptr::null_mut(),
-        fullscreen: false,
-        occluded: false,
-        cursor_shown: true,
-        current_cursor: CursorIcon::Default,
-        cursor_grabbed: false,
-        cursors: HashMap::new(),
-        gfx_api: conf.platform.apple_gfx_api,
-        f: Some(Box::new(f)),
-        event_handler: None,
-        native_requests: rx,
-        modifiers: Modifiers::default(),
-        update_requested: true,
-        last_paint_start_time: Instant::now(),
-        ime_enabled: false,
-        ime_position: (0, 0),
-        marked_text: String::new(),
-    };
-
-    let app_delegate_class = define_app_delegate();
-    let app_delegate_instance: ObjcId = msg_send![app_delegate_class, new];
-    (*app_delegate_instance).set_ivar("activated", false);
-
-    let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-    let () = msg_send![ns_app, setDelegate: app_delegate_instance];
-    let () = msg_send![
-        ns_app,
-        setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular
-            as i64
-    ];
-
-    if let Some(icon) = &conf.icon {
-        set_icon(ns_app, icon);
-    }
-
-    initialize_menu_bar(ns_app);
-
-    let mut window_masks = NSWindowStyleMask::NSTitledWindowMask as u64
-        | NSWindowStyleMask::NSClosableWindowMask as u64
-        | NSWindowStyleMask::NSMiniaturizableWindowMask as u64;
-
-    if conf.window_resizable {
-        window_masks |= NSWindowStyleMask::NSResizableWindowMask as u64;
-    }
-
-    let window_frame = NSRect {
-        origin: NSPoint { x: 0., y: 0. },
-        size: NSSize {
-            width: conf.window_width as f64,
-            height: conf.window_height as f64,
-        },
-    };
-
-    let window: ObjcId = msg_send![class!(NSWindow), alloc];
-    let window: ObjcId = msg_send![
-        window,
-        initWithContentRect: window_frame
-        styleMask: window_masks
-        backing: NSBackingStoreType::NSBackingStoreBuffered as u64
-        defer: NO
-    ];
-    assert!(!window.is_null());
-
-    let window_delegate_class = define_cocoa_window_delegate();
-    let window_delegate: ObjcId = msg_send![window_delegate_class, new];
-    let () = msg_send![window, setDelegate: window_delegate];
-
-    (*window_delegate).set_ivar("display_ptr", &mut display as *mut _ as *mut c_void);
-
-    let title = str_to_nsstring(&conf.window_title);
-    //let () = msg_send![window, setReleasedWhenClosed: NO];
-    let () = msg_send![window, setTitle: title];
-
-    let view = match conf.platform.apple_gfx_api {
-        AppleGfxApi::OpenGl => create_opengl_view(&mut display, conf.sample_count, conf.high_dpi),
-        AppleGfxApi::Metal => create_metal_view(&mut display, conf.sample_count, conf.high_dpi),
-    };
-    {
-        let mut d = native_display().lock().unwrap();
-        d.view = view;
-    }
-    (*view).set_ivar("display_ptr", &mut display as *mut _ as *mut c_void);
-
-    // Tell the view to accept file drops. Without this, dragging files onto the window will do nothing.
-    let dragged_types: ObjcId =
-        msg_send![class!(NSArray), arrayWithObject: NSPasteboardTypeFileURL];
-    let () = msg_send![view, registerForDraggedTypes: dragged_types];
-
-    display.window = window;
-    display.view = view;
-
-    // cannot place it to create_opengl_view, because it should be called after setContentView
-    if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
-        msg_send_![display.gl_context, setView:view];
-        msg_send_![display.gl_context, makeCurrentContext];
-
-        gl::load_gl_funcs(|proc| {
-            let name = std::ffi::CString::new(proc).unwrap();
-
-            get_proc_address(name.as_ptr() as _)
+    unsafe {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clipboard = Box::new(MacosClipboard);
+        crate::set_display(NativeDisplayData {
+            high_dpi: conf.high_dpi,
+            gfx_api: conf.platform.apple_gfx_api,
+            blocking_event_loop: conf.platform.blocking_event_loop,
+            ..NativeDisplayData::new(conf.window_width, conf.window_height, tx, clipboard)
         });
-    }
 
-    let () = msg_send![window, setContentView: view];
-    // InVisibleRect follows resize; 0x400 enables notifications during mouse drags.
-    let bounds: NSRect = msg_send![view, bounds];
-    let tracking: ObjcId = msg_send![class!(NSTrackingArea), alloc];
-    let tracking: ObjcId = msg_send![tracking,
-        initWithRect: bounds
-        options: (NSTrackignActiveAlways | NSTrackingInVisibleRect
-            | NSTrackingMouseEnteredAndExited | 0x400u64)
-        owner: view
-        userInfo: nil
-    ];
-    let () = msg_send![view, addTrackingArea: tracking];
-    // The view retains the tracking area.
-    let () = msg_send![tracking, release];
-    let () = msg_send![window, makeFirstResponder: view];
+        let mut display = MacosDisplay {
+            view: std::ptr::null_mut(),
+            window: std::ptr::null_mut(),
+            gl_context: std::ptr::null_mut(),
+            fullscreen: false,
+            occluded: false,
+            cursor_shown: true,
+            current_cursor: CursorIcon::Default,
+            cursor_grabbed: false,
+            cursors: HashMap::new(),
+            gfx_api: conf.platform.apple_gfx_api,
+            f: Some(Box::new(f)),
+            event_handler: None,
+            native_requests: rx,
+            modifiers: Modifiers::default(),
+            update_requested: true,
+            last_paint_start_time: Instant::now(),
+            text_input: None,
+            ime_rect: (0., 0., 0., 0.),
+            marked_text: String::new(),
+            marked_selection: NSRange {
+                location: 0,
+                length: 0,
+            },
+        };
 
-    let _ = display.update_dimensions();
+        let app_delegate_class = define_app_delegate();
+        let app_delegate_instance: ObjcId = msg_send![app_delegate_class, new];
+        (*app_delegate_instance).set_ivar("activated", false);
 
-    assert!(!view.is_null());
+        let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+        let () = msg_send![ns_app, setDelegate: app_delegate_instance];
+        let () = msg_send![
+            ns_app,
+            setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular
+                as i64
+        ];
 
-    let () = msg_send![window, center];
-    let () = msg_send![window, setAcceptsMouseMovedEvents: YES];
-
-    if conf.fullscreen {
-        let () = msg_send![window, toggleFullScreen: nil];
-    }
-
-    msg_send_![window, orderFront: nil];
-    let () = msg_send![window, makeKeyAndOrderFront: nil];
-
-    let () = msg_send![ns_app, finishLaunching];
-
-    // Found this here: https://github.com/kovidgoyal/kitty/issues/6341#issuecomment-1578348104
-    let current_runloop = msg_send_![class!(NSRunLoop), currentRunLoop];
-    let timer = match conf.platform.apple_gfx_api {
-        AppleGfxApi::OpenGl => msg_send_![class!(NSTimer), timerWithTimeInterval:0.016 // ~60FPS
-                                                           target:view
-                                                           selector:sel!(setNeedsDisplayHack)
-                                                           userInfo:nil
-                                                           repeats:YES],
-        AppleGfxApi::Metal => msg_send_![class!(NSTimer), timerWithTimeInterval:0.016 // ~60FPS
-                                                          target:view
-                                                          selector:sel!(draw)
-                                                          userInfo:nil
-                                                          repeats:YES],
-    };
-    msg_send_![current_runloop, addTimer:timer forMode:NSEventTrackingRunLoopMode];
-
-    // Basically reimplementing msg_send![ns_app, run] here
-    let distant_future: ObjcId = msg_send![class!(NSDate), distantFuture];
-    let distant_past: ObjcId = msg_send![class!(NSDate), distantPast];
-    let frame_pacer = if conf.platform.blocking_event_loop {
-        None
-    } else {
-        FramePacer::new()
-    };
-    let mut done = false;
-    while !(done || crate::native_display().lock().unwrap().quit_ordered) {
-
-        // Wait at the top for just in time rendering
-        if let Some(frame_pacer) = frame_pacer.as_ref() {
-            frame_pacer.wait_next_frame(Duration::from_millis(50));
+        if let Some(icon) = &conf.icon {
+            set_icon(ns_app, icon);
         }
 
-        while let Ok(request) = display.native_requests.try_recv() {
-            display.process_request(request);
+        initialize_menu_bar(ns_app);
+
+        let mut window_masks = NSWindowStyleMask::NSTitledWindowMask as u64
+            | NSWindowStyleMask::NSClosableWindowMask as u64
+            | NSWindowStyleMask::NSMiniaturizableWindowMask as u64;
+
+        if conf.window_resizable {
+            window_masks |= NSWindowStyleMask::NSResizableWindowMask as u64;
         }
 
+        let window_frame = NSRect {
+            origin: NSPoint { x: 0., y: 0. },
+            size: NSSize {
+                width: conf.window_width as f64,
+                height: conf.window_height as f64,
+            },
+        };
+
+        let window: ObjcId = msg_send![class!(NSWindow), alloc];
+        let window: ObjcId = msg_send![
+            window,
+            initWithContentRect: window_frame
+            styleMask: window_masks
+            backing: NSBackingStoreType::NSBackingStoreBuffered as u64
+            defer: NO
+        ];
+        assert!(!window.is_null());
+
+        let window_delegate_class = define_cocoa_window_delegate();
+        let window_delegate: ObjcId = msg_send![window_delegate_class, new];
+        let () = msg_send![window, setDelegate: window_delegate];
+
+        (*window_delegate).set_ivar("display_ptr", &mut display as *mut _ as *mut c_void);
+
+        let title = str_to_nsstring(&conf.window_title);
+        //let () = msg_send![window, setReleasedWhenClosed: NO];
+        let () = msg_send![window, setTitle: title];
+
+        let view = match conf.platform.apple_gfx_api {
+            AppleGfxApi::OpenGl => create_opengl_view(&mut display, conf.sample_count, conf.high_dpi),
+            AppleGfxApi::Metal => create_metal_view(&mut display, conf.sample_count, conf.high_dpi),
+        };
         {
-            let d = native_display().lock().unwrap();
-            if d.quit_requested || d.quit_ordered {
-                done = true;
-            }
+            let mut d = native_display().lock().unwrap();
+            d.view = view;
+        }
+        (*view).set_ivar("display_ptr", &mut display as *mut _ as *mut c_void);
+
+        // Tell the view to accept file drops. Without this, dragging files onto the window will do nothing.
+        let dragged_types: ObjcId =
+            msg_send![class!(NSArray), arrayWithObject: NSPasteboardTypeFileURL];
+        let () = msg_send![view, registerForDraggedTypes: dragged_types];
+
+        display.window = window;
+        display.view = view;
+
+        // cannot place it to create_opengl_view, because it should be called after setContentView
+        if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
+            msg_send_![display.gl_context, setView:view];
+            msg_send_![display.gl_context, makeCurrentContext];
+
+            gl::load_gl_funcs(|proc| {
+                let name = std::ffi::CString::new(proc).unwrap();
+
+                get_proc_address(name.as_ptr() as _)
+            });
         }
 
-        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
-        if block_on_wait {
-            let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: distant_future inMode:NSDefaultRunLoopMode dequeue:YES];
+        let () = msg_send![window, setContentView: view];
+        // InVisibleRect follows resize; 0x400 enables notifications during mouse drags.
+        let bounds: NSRect = msg_send![view, bounds];
+        let tracking: ObjcId = msg_send![class!(NSTrackingArea), alloc];
+        let tracking: ObjcId = msg_send![tracking,
+            initWithRect: bounds
+            options: (NSTrackignActiveAlways | NSTrackingInVisibleRect
+                | NSTrackingMouseEnteredAndExited | 0x400u64)
+            owner: view
+            userInfo: nil
+        ];
+        let () = msg_send![view, addTrackingArea: tracking];
+        // The view retains the tracking area.
+        let () = msg_send![tracking, release];
+        let () = msg_send![window, makeFirstResponder: view];
 
-            if event != nil {
-                display.generate_swallowed_key_events(event);
+        let _ = display.update_dimensions();
+
+        assert!(!view.is_null());
+
+        let () = msg_send![window, center];
+        let () = msg_send![window, setAcceptsMouseMovedEvents: YES];
+
+        if conf.fullscreen {
+            let () = msg_send![window, toggleFullScreen: nil];
+        }
+
+        msg_send_![window, orderFront: nil];
+        let () = msg_send![window, makeKeyAndOrderFront: nil];
+
+        let () = msg_send![ns_app, finishLaunching];
+
+        // Found this here: https://github.com/kovidgoyal/kitty/issues/6341#issuecomment-1578348104
+        let current_runloop = msg_send_![class!(NSRunLoop), currentRunLoop];
+        let timer = match conf.platform.apple_gfx_api {
+            AppleGfxApi::OpenGl => msg_send_![class!(NSTimer), timerWithTimeInterval:0.016 // ~60FPS
+                                                               target:view
+                                                               selector:sel!(setNeedsDisplayHack)
+                                                               userInfo:nil
+                                                               repeats:YES],
+            AppleGfxApi::Metal => msg_send_![class!(NSTimer), timerWithTimeInterval:0.016 // ~60FPS
+                                                              target:view
+                                                              selector:sel!(draw)
+                                                              userInfo:nil
+                                                              repeats:YES],
+        };
+        msg_send_![current_runloop, addTimer:timer forMode:NSEventTrackingRunLoopMode];
+
+        // Basically reimplementing msg_send![ns_app, run] here
+        let distant_future: ObjcId = msg_send![class!(NSDate), distantFuture];
+        let distant_past: ObjcId = msg_send![class!(NSDate), distantPast];
+        let frame_pacer = if conf.platform.blocking_event_loop {
+            None
+        } else {
+            FramePacer::new()
+        };
+        let mut done = false;
+        while !(done || crate::native_display().lock().unwrap().quit_ordered) {
+
+            // Wait at the top for just in time rendering
+            if let Some(frame_pacer) = frame_pacer.as_ref() {
+                frame_pacer.wait_next_frame(Duration::from_millis(50));
             }
 
-            let () = msg_send![ns_app, sendEvent:event];
-        } else {
-            loop {
-                let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: distant_past inMode:NSDefaultRunLoopMode dequeue:YES];
-                if event == nil {
-                    break;
+            while let Ok(request) = display.native_requests.try_recv() {
+                display.process_request(request);
+            }
+
+            {
+                let d = native_display().lock().unwrap();
+                if d.quit_requested || d.quit_ordered {
+                    done = true;
                 }
-                display.generate_swallowed_key_events(event);
+            }
+
+            let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+            if block_on_wait {
+                let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: distant_future inMode:NSDefaultRunLoopMode dequeue:YES];
+
+                if event != nil {
+                    display.generate_swallowed_key_events(event);
+                }
 
                 let () = msg_send![ns_app, sendEvent:event];
+            } else {
+                loop {
+                    let event: ObjcId = msg_send![ns_app, nextEventMatchingMask: NSEventMask::NSAnyEventMask untilDate: distant_past inMode:NSDefaultRunLoopMode dequeue:YES];
+                    if event == nil {
+                        break;
+                    }
+                    display.generate_swallowed_key_events(event);
+
+                    let () = msg_send![ns_app, sendEvent:event];
+                }
             }
-        }
 
-        if !conf.platform.blocking_event_loop || display.update_requested {
-            perform_redraw(&mut display, conf.platform.apple_gfx_api, false);
-        }
+            if !conf.platform.blocking_event_loop || display.update_requested {
+                perform_redraw(&mut display, conf.platform.apple_gfx_api, false);
+            }
 
+        }
     }
 }

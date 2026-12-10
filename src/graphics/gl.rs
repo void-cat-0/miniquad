@@ -31,6 +31,7 @@ struct Buffer {
     // used only as a type argument for glDrawElements and can be
     // 1, 2 or 4
     index_type: Option<u32>,
+    usage: GLenum,
 }
 
 #[derive(Debug)]
@@ -314,7 +315,7 @@ impl TransferCaps {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-unsafe fn transfer_extensions(indexed: bool) -> Vec<String> {
+unsafe fn transfer_extensions(indexed: bool) -> Vec<String> { unsafe {
     use std::ffi::CStr;
     if indexed {
         (0..gl_integer(GL_NUM_EXTENSIONS).max(0) as GLuint)
@@ -335,13 +336,13 @@ unsafe fn transfer_extensions(indexed: bool) -> Vec<String> {
                 .collect()
         }
     }
-}
+}}
 
 // GLES can expose RGBA/FLOAT rather than RGBA/HALF_FLOAT as the readable
 // pair for a floating-point color attachment. GL widens its binary16 values
 // exactly; convert the finite widened values back to their original bits.
 #[cfg(not(target_arch = "wasm32"))]
-unsafe fn read_es_half_float(width: GLsizei, height: GLsizei, bytes: &mut [u8]) {
+unsafe fn read_es_half_float(width: GLsizei, height: GLsizei, bytes: &mut [u8]) { unsafe {
     let format = gl_integer(GL_IMPLEMENTATION_COLOR_READ_FORMAT) as GLenum;
     let pixel_type = gl_integer(GL_IMPLEMENTATION_COLOR_READ_TYPE) as GLenum;
     match (format, pixel_type) {
@@ -367,13 +368,13 @@ unsafe fn read_es_half_float(width: GLsizei, height: GLsizei, bytes: &mut [u8]) 
                 pixel_type,
                 floats.as_mut_ptr().cast(),
             );
-            for (value, out) in floats.into_iter().zip(bytes.chunks_exact_mut(2)) {
+            for (value, out) in floats.into_iter().zip(bytes.as_chunks_mut::<2>().0) {
                 out.copy_from_slice(&narrow_widened_half(value).to_ne_bytes());
             }
         }
         _ => panic!("this GLES context does not support RGBA half-float readback"),
     }
-}
+}}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn narrow_widened_half(value: f32) -> u16 {
@@ -414,11 +415,11 @@ fn mip_sizes(width: GLsizei, height: GLsizei) -> impl Iterator<Item = (GLsizei, 
     })
 }
 
-unsafe fn gl_integer(param: GLenum) -> GLint {
+unsafe fn gl_integer(param: GLenum) -> GLint { unsafe {
     let mut value = 0;
     glGetIntegerv(param, &mut value);
     value
-}
+}}
 
 // Borrow the actual GL binding on the active texture unit without changing the
 // active unit or Miniquad's cache. Raw GL users need not synchronize the cache
@@ -426,7 +427,7 @@ unsafe fn gl_integer(param: GLenum) -> GLint {
 struct TransferTextureBinding(GLenum, GLuint);
 
 impl TransferTextureBinding {
-    unsafe fn new(kind: TextureKind, texture: GLuint) -> Self {
+    unsafe fn new(kind: TextureKind, texture: GLuint) -> Self { unsafe {
         let name = match kind {
             TextureKind::Texture2D => GL_TEXTURE_BINDING_2D,
             TextureKind::CubeMap => GL_TEXTURE_BINDING_CUBE_MAP,
@@ -434,7 +435,7 @@ impl TransferTextureBinding {
         let binding = Self(kind.into(), gl_integer(name) as GLuint);
         glBindTexture(binding.0, texture);
         binding
-    }
+    }}
 }
 
 impl Drop for TransferTextureBinding {
@@ -456,7 +457,7 @@ struct TightPixelStore {
 }
 
 impl TightPixelStore {
-    unsafe fn new(caps: &TransferCaps, transfer: PixelTransfer) -> Self {
+    unsafe fn new(caps: &TransferCaps, transfer: PixelTransfer) -> Self { unsafe {
         let (alignment, subimage, offsets, buffer, binding) = match transfer {
             PixelTransfer::Pack => (
                 GL_PACK_ALIGNMENT,
@@ -511,16 +512,16 @@ impl TightPixelStore {
             }
         }
         state
-    }
+    }}
 
-    unsafe fn set(&mut self, param: GLenum, tight: GLint) {
+    unsafe fn set(&mut self, param: GLenum, tight: GLint) { unsafe {
         let previous = gl_integer(param);
         if previous != tight {
             self.params[self.count] = (param, previous);
             self.count += 1;
             glPixelStorei(param, tight);
         }
-    }
+    }}
 }
 
 impl Drop for TightPixelStore {
@@ -544,7 +545,7 @@ struct ReadbackFramebuffer {
 }
 
 impl ReadbackFramebuffer {
-    unsafe fn new(caps: &TransferCaps, depth: bool) -> Option<Self> {
+    unsafe fn new(caps: &TransferCaps, depth: bool) -> Option<Self> { unsafe {
         let target = if caps.split_framebuffers && !depth {
             GL_READ_FRAMEBUFFER
         } else {
@@ -569,7 +570,7 @@ impl ReadbackFramebuffer {
             previous: previous as GLuint,
             previous_read,
         })
-    }
+    }}
 }
 
 impl Drop for ReadbackFramebuffer {
@@ -1802,6 +1803,7 @@ impl RenderingBackend for GlContext {
             buffer_type: type_,
             size,
             index_type,
+            usage: gl_usage,
         };
 
         BufferId(self.buffers.add(buffer))
@@ -1828,7 +1830,15 @@ impl RenderingBackend for GlContext {
         self.cache.store_buffer_binding(gl_target);
         self.cache
             .bind_buffer(gl_target, buffer.gl_buf, buffer.index_type);
-        unsafe { glBufferSubData(gl_target, 0, size as _, data.ptr as _) };
+        unsafe {
+            // A stream buffer is usually rewritten while the GPU may still
+            // read last frame's contents: hand the old storage back to the
+            // driver first, so the write does not wait for those draws.
+            if buffer.usage == GL_STREAM_DRAW {
+                glBufferData(gl_target, buffer.size as _, std::ptr::null(), buffer.usage);
+            }
+            glBufferSubData(gl_target, 0, size as _, data.ptr as _)
+        };
         self.cache.restore_buffer_binding(gl_target);
     }
 
@@ -1914,7 +1924,7 @@ impl RenderingBackend for GlContext {
                 let vb = vertex_buffers[attribute.buffer_index];
                 let vb = self.buffers[vb.0];
 
-                if cached_attr.map_or(true, |cached_attr| {
+                if cached_attr.is_none_or(|cached_attr| {
                     attribute != cached_attr.attribute || cached_attr.gl_vbuf != vb.gl_buf
                 }) {
                     self.cache

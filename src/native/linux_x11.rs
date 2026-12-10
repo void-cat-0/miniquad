@@ -74,19 +74,19 @@ unsafe extern "C" fn preedit_done_callback(
     _xic: libx11::XIC,
     client_data: *mut libc::c_void,
     _call_data: *mut libc::c_void,
-) {
+) { unsafe {
     let display_ptr = client_data as *mut X11Display;
     if !display_ptr.is_null() {
         (*display_ptr).preedit_text.clear();
         (*display_ptr).pending_preedit_update = true;
     }
-}
+}}
 
 unsafe extern "C" fn preedit_draw_callback(
     _xic: libx11::XIC,
     client_data: *mut libc::c_void,
     call_data: *mut libc::c_void,
-) {
+) { unsafe {
     let display_ptr = client_data as *mut X11Display;
     if display_ptr.is_null() || call_data.is_null() {
         return;
@@ -128,9 +128,10 @@ unsafe extern "C" fn preedit_draw_callback(
     }
 
     display.preedit_text = chars.into_iter().collect();
-    display.preedit_cursor = draw_data.caret as usize;
+    display.preedit_cursor =
+        crate::text_input::chars_to_utf16(&display.preedit_text, draw_data.caret.max(0) as usize);
     display.pending_preedit_update = true;
-}
+}}
 
 unsafe extern "C" fn preedit_caret_callback(
     _xic: libx11::XIC,
@@ -140,12 +141,41 @@ unsafe extern "C" fn preedit_caret_callback(
     0
 }
 
-impl X11Display {
-    pub unsafe fn init_xim(&mut self, window: Window) {
-        libc::setlocale(libc::LC_ALL, b"\0".as_ptr() as _);
-        libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as _);
+/// Whether a text input session that composes (not a password field) is active.
+fn ime_session_active() -> bool {
+    crate::text_input::session().is_some_and(|config| !config.is_secure() && !config.read_only)
+}
 
-        let mod_res = (self.libx11.XSetLocaleModifiers)(b"\0".as_ptr() as _);
+impl X11Display {
+    unsafe fn set_spot_location(&mut self) { unsafe {
+        if self.xic.is_null() {
+            return;
+        }
+        let pt = libx11::XPoint {
+            x: self.ime_pos.0 as libc::c_short,
+            y: self.ime_pos.1 as libc::c_short,
+        };
+        let preedit_attr = (self.libx11.XVaCreateNestedList)(
+            0,
+            libx11::XNSpotLocation.as_ptr() as *const core::ffi::c_char,
+            &pt as *const libx11::XPoint,
+            std::ptr::null::<core::ffi::c_void>(),
+        );
+        if !preedit_attr.is_null() {
+            (self.libx11.XSetICValues)(
+                self.xic,
+                libx11::XNPreeditAttributes.as_ptr() as *const core::ffi::c_char,
+                preedit_attr,
+                std::ptr::null::<core::ffi::c_void>(),
+            );
+            (self.libx11.XFree)(preedit_attr);
+        }
+    }}
+
+    pub unsafe fn init_xim(&mut self, window: Window) { unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr() as _);
+
+        let mod_res = (self.libx11.XSetLocaleModifiers)(c"".as_ptr() as _);
         if mod_res.is_null() {
             eprintln!("WARNING: XSetLocaleModifiers returned NULL! XIM may not work properly with current $XMODIFIERS.");
         }
@@ -172,22 +202,23 @@ impl X11Display {
             (self.libx11.XFree)(styles_ptr as *mut libc::c_void);
         }
 
+        type XimProc = unsafe extern "C" fn(libx11::XIC, *mut libc::c_void, *mut libc::c_void) -> libc::c_int;
         self.xim_callbacks = [
             libx11::XIMCallback {
                 client_data: self as *mut _ as *mut libc::c_void,
-                callback: Some(std::mem::transmute(preedit_start_callback as *const ())),
+                callback: Some(std::mem::transmute::<*const (), XimProc>(preedit_start_callback as *const ())),
             },
             libx11::XIMCallback {
                 client_data: self as *mut _ as *mut libc::c_void,
-                callback: Some(std::mem::transmute(preedit_done_callback as *const ())),
+                callback: Some(std::mem::transmute::<*const (), XimProc>(preedit_done_callback as *const ())),
             },
             libx11::XIMCallback {
                 client_data: self as *mut _ as *mut libc::c_void,
-                callback: Some(std::mem::transmute(preedit_draw_callback as *const ())),
+                callback: Some(std::mem::transmute::<*const (), XimProc>(preedit_draw_callback as *const ())),
             },
             libx11::XIMCallback {
                 client_data: self as *mut _ as *mut libc::c_void,
-                callback: Some(std::mem::transmute(preedit_caret_callback as *const ())),
+                callback: Some(std::mem::transmute::<*const (), XimProc>(preedit_caret_callback as *const ())),
             },
         ];
 
@@ -270,8 +301,6 @@ impl X11Display {
             return;
         }
 
-        (self.libx11.XSetICFocus)(self.xic);
-
         let mut fe_mask: libc::c_long = 0;
         let res = (self.libx11.XGetICValues)(
             self.xic,
@@ -298,9 +327,9 @@ impl X11Display {
             | PropertyChangeMask;
         let combined_mask = base_mask | fe_mask;
         (self.libx11.XSelectInput)(self.display, window, combined_mask);
-    }
+    }}
 
-    unsafe fn process_event(&mut self, event: &mut XEvent, event_handler: &mut dyn EventHandler) {
+    unsafe fn process_event(&mut self, event: &mut XEvent, event_handler: &mut dyn EventHandler) { unsafe {
         if !self.xic.is_null() {
             let win = if event.xany.window != 0 {
                 event.xany.window
@@ -310,11 +339,8 @@ impl X11Display {
             let filtered = (self.libx11.XFilterEvent)(event as *mut _, win);
             if self.pending_preedit_update {
                 self.pending_preedit_update = false;
-                let ime_active = crate::native_display()
-                    .try_lock()
-                    .map(|d| d.ime_enabled)
-                    .unwrap_or(false);
-                if ime_active {
+                // A cleared preedit is delivered even after the session ended.
+                if ime_session_active() || self.preedit_text.is_empty() {
                     event_handler.on_ime_preedit(&self.preedit_text, self.preedit_cursor);
                 }
             }
@@ -323,11 +349,8 @@ impl X11Display {
             }
         } else if self.pending_preedit_update {
             self.pending_preedit_update = false;
-            let ime_active = crate::native_display()
-                .try_lock()
-                .map(|d| d.ime_enabled)
-                .unwrap_or(false);
-            if ime_active {
+            // A cleared preedit is delivered even after the session ended.
+            if ime_session_active() || self.preedit_text.is_empty() {
                 event_handler.on_ime_preedit(&self.preedit_text, self.preedit_cursor);
             }
         }
@@ -354,13 +377,19 @@ impl X11Display {
                     );
                     if status == libx11::XLookupChars || status == libx11::XLookupBoth {
                         if let Ok(s) = std::str::from_utf8(&buf[..n as usize]) {
+                            // Shortcuts such as Ctrl+A also look up to a control
+                            // character; they are key events, not text.
+                            let s: String = s.chars().filter(|c| !c.is_control()).collect();
+                            let s = s.as_str();
+                            let had_preedit = !self.preedit_text.is_empty();
                             self.preedit_text.clear();
-                            let ime_active = crate::native_display()
-                                .try_lock()
-                                .map(|d| d.ime_enabled)
-                                .unwrap_or(false);
+                            let ime_active = ime_session_active();
                             if ime_active {
-                                event_handler.on_ime_preedit("", 0);
+                                // Only end a composition that exists: an empty
+                                // preedit replaces the selection in editors.
+                                if had_preedit {
+                                    event_handler.on_ime_preedit("", 0);
+                                }
                                 if s.chars().count() > 1 {
                                     event_handler.on_ime_commit(Some(s));
                                 } else {
@@ -456,7 +485,7 @@ impl X11Display {
                 event_handler.mouse_leave_event();
             }
             9 => {
-                if !self.xic.is_null() {
+                if !self.xic.is_null() && ime_session_active() {
                     (self.libx11.XSetICFocus)(self.xic);
                 }
                 event_handler.window_restored_event();
@@ -528,18 +557,12 @@ impl X11Display {
                         self.window,
                         p,
                     );
+                    self.drag_n_drop.finish(&mut self.libx11, self.display, self.window);
                     if let Ok(filenames) = std::str::from_utf8(&bytes) {
-                        let mut d = crate::native_display().try_lock().unwrap();
-                        d.dropped_files = Default::default();
-                        for filename in filenames.lines() {
-                            let path = std::path::PathBuf::from(filename);
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                d.dropped_files.paths.push(path);
-                                d.dropped_files.bytes.push(bytes);
-                            }
-                        }
-                        // drop d since files_dropped_event is likely to need access to it
-                        drop(d);
+                        crate::native::take_dropped_files(
+                            crate::native::uri_list_paths(filenames),
+                            self.drag_n_drop.position,
+                        );
                         event_handler.files_dropped_event();
                     }
                 }
@@ -557,12 +580,11 @@ impl X11Display {
             17 => {}
 
             // GenericEvent
-            35 if Some(event.xcookie.extension) == self.libxi.xi_extension_opcode => {
-                if event.xcookie.evtype == xi_input::XI_RawMotion {
+            35 if Some(event.xcookie.extension) == self.libxi.xi_extension_opcode
+                && event.xcookie.evtype == xi_input::XI_RawMotion => {
                     let (dx, dy) = self.libxi.read_cookie(&mut event.xcookie, self.display);
                     event_handler.raw_mouse_motion(dx as f32, dy as f32);
                 }
-            }
             _ => {}
         };
 
@@ -575,11 +597,11 @@ impl X11Display {
                 d.quit_ordered = true
             }
         }
-    }
+    }}
 
     // TODO: right now it just exits early if fullscreen is false.
     // should be able to able to go back from fullscreen to windowed instead
-    unsafe fn set_fullscreen(&mut self, window: Window, fullscreen: bool) {
+    unsafe fn set_fullscreen(&mut self, window: Window, fullscreen: bool) { unsafe {
         let wm_state = (self.libx11.XInternAtom)(
             self.display,
             b"_NET_WM_STATE\x00" as *const u8 as *const _,
@@ -622,10 +644,10 @@ impl X11Display {
         // however, this is X, so just in case - the second method
         // send ClientMessage to the window with request to change property to fullscreen
         {
-            let mut data = [0isize; 5];
+            let mut data = [0 as libc::c_long; 5];
 
             data[0] = 1;
-            data[1] = wm_fullscreen as isize;
+            data[1] = wm_fullscreen as libc::c_long;
             data[2] = 0;
 
             let mut ev = XClientMessageEvent {
@@ -637,7 +659,7 @@ impl X11Display {
                 display: self.display,
                 format: 32,
                 data: ClientMessageData {
-                    l: std::mem::transmute(data),
+                    l: data,
                 },
             };
             (self.libx11.XSendEvent)(
@@ -648,19 +670,19 @@ impl X11Display {
                 &mut ev as *mut XClientMessageEvent as *mut _,
             );
         }
-    }
+    }}
 
-    unsafe fn set_window_size(&mut self, window: Window, new_width: i32, new_height: i32) {
+    unsafe fn set_window_size(&mut self, window: Window, new_width: i32, new_height: i32) { unsafe {
         (self.libx11.XResizeWindow)(self.display, window, new_width, new_height);
         (self.libx11.XFlush)(self.display);
-    }
+    }}
 
     /// Set the window position in screen coordinates.
-    unsafe fn set_window_position(&mut self, window: Window, new_x: i32, new_y: i32) {
+    unsafe fn set_window_position(&mut self, window: Window, new_x: i32, new_y: i32) { unsafe {
         (self.libx11.XMoveWindow)(self.display, window, new_x, new_y);
-    }
+    }}
 
-    pub unsafe fn set_cursor_grab(&mut self, window: Window, grab: bool) {
+    pub unsafe fn set_cursor_grab(&mut self, window: Window, grab: bool) { unsafe {
         (self.libx11.XUngrabPointer)(self.display, 0);
 
         if grab {
@@ -690,8 +712,8 @@ impl X11Display {
         }
 
         (self.libx11.XFlush)(self.display);
-    }
-    pub unsafe fn set_cursor(&mut self, window: Window, cursor: Option<CursorIcon>) {
+    }}
+    pub unsafe fn set_cursor(&mut self, window: Window, cursor: Option<CursorIcon>) { unsafe {
         let libx11 = &mut self.libx11;
         let display = self.display;
 
@@ -718,7 +740,7 @@ impl X11Display {
             }),
         };
         (libx11.XDefineCursor)(display, window, cursor);
-    }
+    }}
 
     fn process_request(&mut self, request: Request) {
         use Request::*;
@@ -747,55 +769,51 @@ impl X11Display {
                 ShowKeyboard(..) => {
                     eprintln!("Not implemented for X11")
                 }
-                SetImePosition { x, y } => {
-                    if self.ime_pos != (x as i32, y as i32) {
-                        self.ime_pos = (x as i32, y as i32);
-                        if !self.xic.is_null() {
-                            let pt = libx11::XPoint {
-                                x: x as libc::c_short,
-                                y: y as libc::c_short,
-                            };
-                            let preedit_attr = (self.libx11.XVaCreateNestedList)(
-                                0,
-                                libx11::XNSpotLocation.as_ptr() as *const core::ffi::c_char,
-                                &pt as *const libx11::XPoint,
-                                std::ptr::null::<core::ffi::c_void>(),
-                            );
-                            if !preedit_attr.is_null() {
-                                let ret = (self.libx11.XSetICValues)(
-                                    self.xic,
-                                    libx11::XNPreeditAttributes.as_ptr() as *const core::ffi::c_char,
-                                    preedit_attr,
-                                    std::ptr::null::<core::ffi::c_void>(),
-                                );
-                                if !ret.is_null() {
-                                    let err_str = std::ffi::CStr::from_ptr(ret).to_string_lossy();
-                                    eprintln!("WARNING: XSetICValues(XNPreeditAttributes) returned attribute: {}", err_str);
-                                }
-                                (self.libx11.XFree)(preedit_attr);
-                            }
-                        }
+                SetTextInputRect { x, y, h, .. } => {
+                    // The spot is the baseline position of the next character.
+                    let spot = (x.round() as i32, (y + h).round() as i32);
+                    if self.ime_pos != spot {
+                        self.ime_pos = spot;
+                        self.set_spot_location();
                     }
                 }
-                SetImeEnabled(enabled) => {
-                    if !enabled {
-                        self.preedit_text.clear();
-                        self.pending_preedit_update = true;
-                    }
+                StartTextInput(config) => {
                     if !self.xic.is_null() {
-                        if enabled {
+                        if !config.is_secure() && !config.read_only {
                             (self.libx11.XSetICFocus)(self.xic);
+                            self.set_spot_location();
                         } else {
                             (self.libx11.XUnsetICFocus)(self.xic);
                         }
                     }
                 }
-                UpdateTextInputState { .. } => {}
+                StopTextInput => {
+                    self.preedit_text.clear();
+                    if !self.xic.is_null() {
+                        // Drop any composition before the IC loses focus.
+                        let reset = (self.libx11.Xutf8ResetIC)(self.xic);
+                        if !reset.is_null() {
+                            (self.libx11.XFree)(reset as *mut libc::c_void);
+                        }
+                        (self.libx11.XUnsetICFocus)(self.xic);
+                    }
+                    // Delivered by the next event pass (see process_event).
+                    self.pending_preedit_update = true;
+                }
+                SetTextInputState(_) => {}
+                // Desktop platforms have no haptics.
+                HapticFeedback(_) => {}
+                // Desktop windows do not rotate.
+                SetOrientation(_) => {}
+                // Desktop text fields use their own context menus.
+                ShowTextMenu { .. } | HideTextMenu => {}
+                OpenFilePicker(picker) => crate::native::linux_file_picker::open(picker),
             }
         }
     }
 }
 
+#[allow(clippy::result_large_err)]
 unsafe fn glx_main_loop<F>(
     mut display: X11Display,
     conf: &crate::conf::Conf,
@@ -804,7 +822,7 @@ unsafe fn glx_main_loop<F>(
 ) -> Result<(), X11Display>
 where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
-{
+{ unsafe {
     let mut glx = match glx::Glx::init(&mut display.libx11, display.display, screen, conf) {
         Ok(glx) => glx,
         _ => return Err(display),
@@ -829,6 +847,7 @@ where
     if !conf.headless {
         display.libx11.show_window(display.display, display.window);
     }
+    display.init_xim(display.window);
 
     (display.libx11.XFlush)(display.display);
 
@@ -861,7 +880,10 @@ where
         glx.make_current(display.display, glx_window, glx_context);
 
         let mut count = (display.libx11.XPending)(display.display);
-        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+        // While a picker is open, poll: it hands its files over from a
+        // thread of its own.
+        let picking = crate::native::picker_open();
+        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested && !picking;
         if block_on_wait {
             // if there are multiple events pending, it is still desired to process
             // them all in one frame.
@@ -874,6 +896,12 @@ where
             let mut xevent = _XEvent { type_0: 0 };
             (display.libx11.XNextEvent)(display.display, &mut xevent);
             display.process_event(&mut xevent, &mut *event_handler);
+        }
+
+        if crate::native::announce_picked_files(&mut *event_handler) {
+            display.update_requested = true;
+        } else if picking && count == 0 && conf.platform.blocking_event_loop && !display.update_requested {
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
 
         if !conf.platform.blocking_event_loop || display.update_requested {
@@ -892,8 +920,9 @@ where
     (display.libx11.XCloseDisplay)(display.display);
 
     Ok(())
-}
+}}
 
+#[allow(clippy::result_large_err)]
 unsafe fn egl_main_loop<F>(
     mut display: X11Display,
     conf: &crate::conf::Conf,
@@ -901,7 +930,7 @@ unsafe fn egl_main_loop<F>(
 ) -> Result<(), X11Display>
 where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
-{
+{ unsafe {
     let mut egl_lib = match egl::LibEgl::try_load().ok() {
         Some(glx) => glx,
         _ => return Err(display),
@@ -944,6 +973,7 @@ where
     if !conf.headless {
         display.libx11.show_window(display.display, display.window);
     }
+    display.init_xim(display.window);
     let (w, h) = display
         .libx11
         .query_window_size(display.display, display.window);
@@ -974,7 +1004,10 @@ where
         }
 
         let mut count = (display.libx11.XPending)(display.display);
-        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+        // While a picker is open, poll: it hands its files over from a
+        // thread of its own.
+        let picking = crate::native::picker_open();
+        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested && !picking;
         if block_on_wait {
             // same thing as in glx loop, explained there
             count += 1;
@@ -983,6 +1016,12 @@ where
             let mut xevent = _XEvent { type_0: 0 };
             (display.libx11.XNextEvent)(display.display, &mut xevent);
             display.process_event(&mut xevent, &mut *event_handler);
+        }
+
+        if crate::native::announce_picked_files(&mut *event_handler) {
+            display.update_requested = true;
+        } else if picking && count == 0 && conf.platform.blocking_event_loop && !display.update_requested {
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
 
         if !conf.platform.blocking_event_loop || display.update_requested {
@@ -1000,7 +1039,7 @@ where
     (display.libx11.XCloseDisplay)(display.display);
 
     Ok(())
-}
+}}
 
 pub fn run<F>(conf: &crate::conf::Conf, f: &mut Option<F>) -> Result<(), X11Error>
 where
@@ -1014,10 +1053,10 @@ where
         (libx11.XInitThreads)();
         (libx11.XrmInitialize)();
 
-        libc::setlocale(libc::LC_ALL, b"\0".as_ptr() as _);
-        let loc_res = libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as _);
+        libc::setlocale(libc::LC_ALL, c"".as_ptr() as _);
+        let _loc_res = libc::setlocale(libc::LC_CTYPE, c"".as_ptr() as _);
 
-        let mod_res = (libx11.XSetLocaleModifiers)(b"\0".as_ptr() as _);
+        let mod_res = (libx11.XSetLocaleModifiers)(c"".as_ptr() as _);
         if mod_res.is_null() {
             eprintln!("WARNING: XSetLocaleModifiers returned NULL! (check $XMODIFIERS)");
         }

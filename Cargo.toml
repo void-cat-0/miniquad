@@ -2,8 +2,8 @@
 name = "miniquad"
 version = "0.4.10"
 authors = ["not-fl3 <not.fl3@gmail.com>"]
-edition = "2018"
-rust-version = "1.70"
+edition = "2024"
+rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/not-fl3/miniquad"
 repository = "https://github.com/not-fl3/miniquad"
@@ -38,7 +38,14 @@ winapi = { version = "0.3", features = [
     "shellapi",
     "imm",
     "minwindef",
-    "ntdef"
+    "ntdef",
+    "combaseapi",
+    "objbase",
+    "shobjidl",
+    "shobjidl_core",
+    "shtypes",
+    "winerror",
+    "wtypesbase"
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -75,6 +82,10 @@ ohos-native-buffer-sys = { version = "0.0.1" }
 ohos-init-binding = { version = "0.0.3" }
 ohos-qos-binding = { version = "0.1.0" }
 ohos-bundle-binding = { version = "0.1.0" }
+ohos-display-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings" }
+ohos-pasteboard-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings", features = ["api-13"] }
+ohos-udmf-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings", features = ["api-13"] }
+
 hms-opengtx-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings" }
 
 [target.'cfg(target_env = "ohos")'.build-dependencies]

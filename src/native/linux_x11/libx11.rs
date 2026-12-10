@@ -903,14 +903,14 @@ macro_rules! declare_atoms {
             $(pub $name: Atom,)*
         }
         impl X11Extensions {
-            pub unsafe fn load(libx11: &mut LibX11, display: *mut Display) -> Self {
+            pub unsafe fn load(libx11: &mut LibX11, display: *mut Display) -> Self { unsafe {
                 Self {
                     $($name: {
                         let atom = std::ffi::CString::new($atom).unwrap();
                         (libx11.XInternAtom)(display, atom.as_ptr(), false as _)
                     },)*
                 }
-            }
+            }}
         }
     }
 }
@@ -966,6 +966,7 @@ crate::declare_module!(
     pub fn XSync(*mut Display, c_int) -> c_int,
     pub fn XSetErrorHandler(XErrorHandler) -> XErrorHandler,
     pub fn XGetWindowAttributes(*mut Display, Window, *mut XWindowAttributes) -> c_int,
+    pub fn XTranslateCoordinates(*mut Display, Window, Window, c_int, c_int, *mut c_int, *mut c_int, *mut Window) -> c_int,
     pub fn XMapWindow(*mut Display, Window) -> c_int,
     pub fn XLowerWindow(*mut Display, Window) -> c_int,
     pub fn XRaiseWindow(*mut Display, Window) -> c_int,
@@ -1005,6 +1006,7 @@ crate::declare_module!(
     pub fn XDestroyIC(XIC),
     pub fn XSetICFocus(XIC),
     pub fn XUnsetICFocus(XIC),
+    pub fn Xutf8ResetIC(XIC) -> *mut c_char,
     pub fn Xutf8LookupString(XIC, *mut XKeyEvent, *mut c_char, c_int, *mut KeySym, *mut c_int) -> c_int,
     ...
     pub fn XCreateIC(XIM, ...) -> XIC,
@@ -1017,9 +1019,9 @@ crate::declare_module!(
 );
 
 impl LibX11 {
-    pub unsafe fn load_extensions(&mut self, display: *mut Display) {
+    pub unsafe fn load_extensions(&mut self, display: *mut Display) { unsafe {
         self.extensions = X11Extensions::load(self, display);
-    }
+    }}
 }
 
 crate::declare_module!(

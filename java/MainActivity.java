@@ -19,6 +19,10 @@ import android.view.SurfaceView;
 import android.view.SurfaceHolder;
 import android.view.MotionEvent;
 import android.view.KeyEvent;
+import android.view.ActionMode;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
 
 import android.content.Context;
@@ -26,6 +30,19 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ActivityNotFoundException;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -78,8 +95,12 @@ class HiddenEditText extends EditText {
         setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
             public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
-                QuadNative.surfaceOnImeAction(actionId);
-                return false;
+                if (MainActivity.sTextInputIsMultiline && actionId == EditorInfo.IME_NULL) {
+                    // Enter in a multiline field inserts a newline.
+                    return false;
+                }
+                QuadNative.surfaceOnImeAction(actionId, MainActivity.sFocusedElementId);
+                return true;
             }
         });
 
@@ -131,17 +152,34 @@ class HiddenEditText extends EditText {
         mIgnoreUpdates = ignore;
     }
 
-    public void updateStateFromRust(String text, int selectionStart, int selectionEnd) {
+    public void applyStateFromRust(String text, int selectionStart, int selectionEnd, int composingStart, int composingEnd) {
+        Editable editable = getText();
+        if (editable == null) return;
         mIgnoreUpdates = true;
         try {
-            String currentText = getText() != null ? getText().toString() : "";
-            if (!currentText.equals(text)) {
-                setText(text);
+            int currentComposingStart = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editable);
+            int currentComposingEnd = android.view.inputmethod.BaseInputConnection.getComposingSpanEnd(editable);
+            boolean textChanged = !editable.toString().equals(text);
+            boolean composingEnded = composingStart < 0 && currentComposingStart >= 0;
+            if (textChanged || composingEnded) {
+                android.view.inputmethod.BaseInputConnection.removeComposingSpans(editable);
             }
-            int len = getText().length();
+            if (textChanged) {
+                editable.replace(0, editable.length(), text);
+            }
+            int len = editable.length();
             int start = Math.max(0, Math.min(len, selectionStart));
             int end = Math.max(0, Math.min(len, selectionEnd));
-            setSelection(start, end);
+            Selection.setSelection(editable, start, end);
+            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                if (textChanged || composingEnded) {
+                    imm.restartInput(this);
+                } else {
+                    imm.updateSelection(this, Math.min(start, end), Math.max(start, end),
+                        currentComposingStart, currentComposingEnd);
+                }
+            }
         } finally {
             mIgnoreUpdates = false;
         }
@@ -149,7 +187,9 @@ class HiddenEditText extends EditText {
 
     private void sendStateToRust() {
         if (!mInitialized || mIgnoreUpdates) return;
-        if (MainActivity.sFocusedElementId == -1 || MainActivity.sFocusedElementId == 0) return;
+        // No session, or a new session whose text has not arrived yet: the
+        // editable still holds an earlier field's text.
+        if (MainActivity.sFocusedElementId <= 0 || MainActivity.sAwaitingState) return;
 
         Editable editable = getText();
         if (editable == null) return;
@@ -202,33 +242,6 @@ class QuadSurface
         QuadNative.surfaceOnSurfaceChanged(getNativeSurface(), width, height);
     }
 
-    private float mDownX = 0;
-    private float mDownY = 0;
-    private boolean mIsLongPress = false;
-    private Runnable mLongPressRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (MainActivity.sFocusedElementId != 0 && MainActivity.sFocusedElementId != -1 && MainActivity.sHiddenEditText != null) {
-                mIsLongPress = true;
-                final float x = mDownX;
-                final float y = mDownY;
-                MainActivity.sHiddenEditText.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (MainActivity.sHiddenEditText != null) {
-                            MainActivity.sHiddenEditText.requestFocus();
-                            if (android.os.Build.VERSION.SDK_INT >= 24) {
-                                MainActivity.sHiddenEditText.showContextMenu(x, y);
-                            } else {
-                                MainActivity.sHiddenEditText.showContextMenu();
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    };
-
     @Override
     public boolean onTouch(View v, MotionEvent event) {
         int pointerCount = event.getPointerCount();
@@ -241,14 +254,12 @@ class QuadSurface
             int id = event.getPointerId(pointerIndex);
             final float x = event.getX(pointerIndex);
             final float y = event.getY(pointerIndex);
-            mDownX = x;
-            mDownY = y;
-            mIsLongPress = false;
-            if (getHandler() != null) {
-                getHandler().removeCallbacks(mLongPressRunnable);
-                getHandler().postDelayed(mLongPressRunnable, 500);
+            // Like native fields, a new touch dismisses the text toolbar;
+            // the application shows it again after a long press.
+            if (MainActivity.sInstance != null) {
+                MainActivity.sInstance.finishTextMenu();
             }
-            QuadNative.surfaceOnTouch(id, 0, x, y);
+            QuadNative.surfaceOnTouch(id, 0, x, y, event.getEventTime());
 
             break;
         }
@@ -257,41 +268,31 @@ class QuadSurface
                 final int id = event.getPointerId(i);
                 final float x = event.getX(i);
                 final float y = event.getY(i);
-                if (Math.hypot(x - mDownX, y - mDownY) > 25 && getHandler() != null) {
-                    getHandler().removeCallbacks(mLongPressRunnable);
-                }
-                QuadNative.surfaceOnTouch(id, 1, x, y);
+                QuadNative.surfaceOnTouch(id, 1, x, y, event.getEventTime());
             }
             break;
         }
         case MotionEvent.ACTION_UP:
         case MotionEvent.ACTION_POINTER_UP: {
-            if (getHandler() != null) {
-                getHandler().removeCallbacks(mLongPressRunnable);
-            }
             int pointerIndex = event.getActionIndex();
             int id = event.getPointerId(pointerIndex);
             final float x = event.getX(pointerIndex);
             final float y = event.getY(pointerIndex);
-            if (!mIsLongPress && MainActivity.sHiddenEditText != null && MainActivity.sFocusedElementId != 0 && MainActivity.sFocusedElementId != -1) {
+            if (MainActivity.sHiddenEditText != null && MainActivity.sFocusedElementId > 0) {
                 InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (imm != null) {
                     imm.viewClicked(MainActivity.sHiddenEditText);
                 }
             }
-            int phase = mIsLongPress ? 3 : 2;
-            QuadNative.surfaceOnTouch(id, phase, x, y);
+            QuadNative.surfaceOnTouch(id, 2, x, y, event.getEventTime());
             break;
         }
         case MotionEvent.ACTION_CANCEL: {
-            if (getHandler() != null) {
-                getHandler().removeCallbacks(mLongPressRunnable);
-            }
             for (int i = 0; i < pointerCount; i++) {
                 final int id = event.getPointerId(i);
                 final float x = event.getX(i);
                 final float y = event.getY(i);
-                QuadNative.surfaceOnTouch(id, 3, x, y);
+                QuadNative.surfaceOnTouch(id, 3, x, y, event.getEventTime());
             }
             break;
         }
@@ -305,7 +306,11 @@ class QuadSurface
     @SuppressWarnings("deprecation")
     @Override
     public boolean onKey(View v, int keyCode, KeyEvent event) {
-        if (MainActivity.sFocusedElementId != -1 && MainActivity.sFocusedElementId != 0) {
+        // Back goes through Activity.onBackPressed, which forwards it.
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            return false;
+        }
+        if (MainActivity.sFocusedElementId > 0) {
             return false;
         }
 
@@ -336,7 +341,7 @@ class QuadSurface
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-        if (MainActivity.sHiddenEditText != null && MainActivity.sFocusedElementId != -1 && MainActivity.sFocusedElementId != 0) {
+        if (MainActivity.sHiddenEditText != null && MainActivity.sFocusedElementId > 0) {
             return MainActivity.sHiddenEditText.onCreateInputConnection(outAttrs);
         }
         return null;
@@ -362,23 +367,48 @@ class ResizingLayout
         //% RESIZING_LAYOUT_CONSTRUCTOR
     }
 
+    private int mKeyboardHeight = -1;
+
+    // The surface keeps its size while the soft keyboard is open: only the
+    // system bars pad it. The keyboard is reported as a rectangle covering
+    // the bottom of the surface, and the application scrolls the focused
+    // field into view. Resizing the surface instead would change the
+    // application's layout (and anything that scales with the window) every
+    // time the keyboard opens, which is most visible in landscape.
     @Override
+    @SuppressWarnings("deprecation")
     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+        int left, top, right, bottom, ime;
         if (Build.VERSION.SDK_INT >= 30) {
-            Insets imeInsets = insets.getInsets(WindowInsets.Type.ime());
-            Insets sysInsets = insets.getInsets(WindowInsets.Type.systemBars());
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            left = bars.left;
+            top = bars.top;
+            right = bars.right;
+            bottom = bars.bottom;
+            ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        } else {
+            // Before API 30 the bottom window inset includes the keyboard; the
+            // stable inset is the navigation bar alone.
+            left = insets.getSystemWindowInsetLeft();
+            top = insets.getSystemWindowInsetTop();
+            right = insets.getSystemWindowInsetRight();
+            int all = insets.getSystemWindowInsetBottom();
+            bottom = Math.min(all, insets.getStableInsetBottom());
+            ime = all > bottom ? all : 0;
+        }
+        v.setPadding(left, top, right, bottom);
 
-            int bottomPadding = sysInsets.bottom;
-            if (imeInsets.bottom > 0) {
-                bottomPadding = imeInsets.bottom;
+        // Surface coordinates: the part of the keyboard above the navigation bar.
+        int keyboard = Math.max(0, ime - bottom);
+        if (keyboard != mKeyboardHeight) {
+            mKeyboardHeight = keyboard;
+            int surfaceWidth = Math.max(0, v.getWidth() - left - right);
+            int surfaceHeight = Math.max(0, v.getHeight() - top - bottom);
+            if (keyboard > 0) {
+                QuadNative.surfaceOnKeyboard(true, 0, surfaceHeight - keyboard, surfaceWidth, keyboard);
+            } else {
+                QuadNative.surfaceOnKeyboard(false, 0, 0, 0, 0);
             }
-
-            v.setPadding(
-                sysInsets.left,
-                sysInsets.top,
-                sysInsets.right,
-                bottomPadding
-            );
         }
         return insets;
     }
@@ -396,7 +426,12 @@ public class MainActivity extends Activity {
     public static int sTextInputSelectionEnd = 0;
     public static boolean sTextInputIsPassword = false;
     public static boolean sTextInputIsMultiline = false;
-    public static long sFocusedElementId = -1;
+    public static boolean sTextInputReadOnly = false;
+    // Id of the active text input session (from Rust), 0 when none. Every
+    // state report carries it, so Rust drops reports of an earlier session.
+    public static long sFocusedElementId = 0;
+    // A session started and its text has not arrived yet.
+    public static boolean sAwaitingState = false;
 
     public static String getClipboardTextStatic() {
         if (sInstance != null) {
@@ -411,86 +446,241 @@ public class MainActivity extends Activity {
         }
     }
 
-    public void updateTextInputState(final String text, final int selectionStart, final int selectionEnd, final boolean isPassword, final boolean isMultiline, final long elementId, final int maxLength) {
+    // Text input session: kind, action, and capitalization codes follow
+    // miniquad's TextInputKind, TextInputAction, and TextInputCapitalization.
+    public void startTextInput(final int kind, final int action, final boolean autocorrect, final int capitalization, final boolean readOnly, final long session) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (sHiddenEditText == null) return;
-
+                int inputType;
+                switch (kind) {
+                    case 1: inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD; break;
+                    case 2: inputType = InputType.TYPE_CLASS_NUMBER; break;
+                    case 3: inputType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED; break;
+                    case 4: inputType = InputType.TYPE_CLASS_PHONE; break;
+                    case 5: inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS; break;
+                    case 6: inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI; break;
+                    case 8: inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE; break;
+                    default: inputType = InputType.TYPE_CLASS_TEXT; break;
+                }
+                if ((inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT && kind != 1) {
+                    inputType |= autocorrect ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                    switch (capitalization) {
+                        case 1: inputType |= InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS; break;
+                        case 2: inputType |= InputType.TYPE_TEXT_FLAG_CAP_WORDS; break;
+                        case 3: inputType |= InputType.TYPE_TEXT_FLAG_CAP_SENTENCES; break;
+                        default: break;
+                    }
+                }
+                int imeAction;
+                switch (action) {
+                    case 1: imeAction = EditorInfo.IME_ACTION_DONE; break;
+                    case 2: imeAction = EditorInfo.IME_ACTION_GO; break;
+                    case 3: imeAction = EditorInfo.IME_ACTION_NEXT; break;
+                    case 4: imeAction = EditorInfo.IME_ACTION_PREVIOUS; break;
+                    case 5: imeAction = EditorInfo.IME_ACTION_SEARCH; break;
+                    case 6: imeAction = EditorInfo.IME_ACTION_SEND; break;
+                    case 7: imeAction = EditorInfo.IME_ACTION_NONE; break;
+                    default:
+                        imeAction = kind == 8 ? EditorInfo.IME_ACTION_NONE
+                            : kind == 7 ? EditorInfo.IME_ACTION_SEARCH : EditorInfo.IME_ACTION_DONE;
+                        break;
+                }
+                int imeOptions = imeAction | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+                if (kind == 1 && Build.VERSION.SDK_INT >= 26) {
+                    imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                }
+                finishTextMenu();
+                sTextInputIsPassword = kind == 1;
+                sTextInputIsMultiline = kind == 8;
+                sTextInputReadOnly = readOnly;
+                sFocusedElementId = session;
+                sAwaitingState = true;
                 sHiddenEditText.setIgnoreUpdates(true);
                 try {
-                    boolean focusChanged = (sFocusedElementId != elementId);
-                    boolean paramsChanged = (sTextInputIsPassword != isPassword) || (sTextInputIsMultiline != isMultiline);
-
-                    sTextInputText = text != null ? text : "";
-                    sTextInputSelectionStart = selectionStart;
-                    sTextInputSelectionEnd = selectionEnd;
-                    sTextInputIsPassword = isPassword;
-                    sTextInputIsMultiline = isMultiline;
-                    sFocusedElementId = elementId;
-
-                    if (maxLength > 0) {
-                        sHiddenEditText.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(maxLength) });
-                    } else {
-                        sHiddenEditText.setFilters(new android.text.InputFilter[0]);
+                    // Forget the previous field's text before the input method
+                    // reconnects, so it cannot commit that text into this one.
+                    Editable editable = sHiddenEditText.getText();
+                    if (editable != null) {
+                        android.view.inputmethod.BaseInputConnection.removeComposingSpans(editable);
+                        editable.clear();
                     }
-
-                    int inputType = EditorInfo.TYPE_CLASS_TEXT;
-                    int imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
-                    if (isPassword) {
-                        inputType |= EditorInfo.TYPE_TEXT_VARIATION_PASSWORD;
-                        imeOptions |= EditorInfo.IME_ACTION_DONE;
-                    } else if (isMultiline) {
-                        inputType |= EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE;
-                        imeOptions |= EditorInfo.IME_ACTION_NONE;
-                    } else {
-                        imeOptions |= EditorInfo.IME_ACTION_DONE;
-                    }
-
+                    sTextInputText = "";
                     sHiddenEditText.setInputType(inputType);
                     sHiddenEditText.setImeOptions(imeOptions);
-
-                    Editable editable = sHiddenEditText.getText();
-                    String currentText = editable != null ? editable.toString() : "";
-                    boolean textChanged = !currentText.equals(sTextInputText);
-                    if (textChanged) {
-                        if (editable != null) {
-                            int compStart = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editable);
-                            int compEnd = android.view.inputmethod.BaseInputConnection.getComposingSpanEnd(editable);
-                            if (compStart != -1 || compEnd != -1) {
-                                android.view.inputmethod.BaseInputConnection.removeComposingSpans(editable);
-                            }
-                        }
-                        sHiddenEditText.setText(sTextInputText);
-                    }
-
-                    int len = sHiddenEditText.getText().length();
-                    int start = Math.max(0, Math.min(len, sTextInputSelectionStart));
-                    int end = Math.max(0, Math.min(len, sTextInputSelectionEnd));
-
-                    sHiddenEditText.setSelection(start, end);
-
-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    if (elementId != 0 && elementId != -1) {
-                        sHiddenEditText.requestFocus();
-                        if (imm != null) {
-                            if (focusChanged || paramsChanged) {
-                                imm.restartInput(sHiddenEditText);
-                            }
-                            imm.showSoftInput(sHiddenEditText, InputMethodManager.SHOW_IMPLICIT);
-                            imm.updateSelection(sHiddenEditText, start, end, -1, -1);
-                        }
-                    } else {
-                        sHiddenEditText.clearFocus();
-                        if (imm != null) {
-                            imm.hideSoftInputFromWindow(sHiddenEditText.getWindowToken(), 0);
-                        }
-                    }
+                    sHiddenEditText.setFilters(new android.text.InputFilter[0]);
                 } finally {
                     sHiddenEditText.setIgnoreUpdates(false);
                 }
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                sHiddenEditText.requestFocus();
+                if (imm != null) {
+                    imm.restartInput(sHiddenEditText);
+                    if (readOnly) {
+                        imm.hideSoftInputFromWindow(sHiddenEditText.getWindowToken(), 0);
+                    } else {
+                        imm.showSoftInput(sHiddenEditText, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                }
             }
         });
+    }
+
+    public void stopTextInput() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                sFocusedElementId = 0;
+                sAwaitingState = false;
+                finishTextMenu();
+                if (sHiddenEditText == null) return;
+                Editable editable = sHiddenEditText.getText();
+                if (editable != null) {
+                    sHiddenEditText.setIgnoreUpdates(true);
+                    try {
+                        android.view.inputmethod.BaseInputConnection.removeComposingSpans(editable);
+                        editable.clear();
+                    } finally {
+                        sHiddenEditText.setIgnoreUpdates(false);
+                    }
+                }
+                sTextInputText = "";
+                sHiddenEditText.clearFocus();
+                view.requestFocus();
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(sHiddenEditText.getWindowToken(), 0);
+                }
+            }
+        });
+    }
+
+    public void setTextInputState(final String text, final int selectionStart, final int selectionEnd, final int composingStart, final int composingEnd) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (sHiddenEditText == null || sFocusedElementId <= 0) return;
+                sTextInputText = text != null ? text : "";
+                sAwaitingState = false;
+                sHiddenEditText.applyStateFromRust(sTextInputText, selectionStart, selectionEnd, composingStart, composingEnd);
+                if (mTextMenu != null) {
+                    mTextMenu.invalidate();
+                }
+            }
+        });
+    }
+
+    // Floating text toolbar (Cut, Copy, Paste, Select all), the same
+    // ActionMode.TYPE_FLOATING toolbar native text fields show. Rust opens it
+    // with the selection's bounds in surface pixels.
+    private ActionMode mTextMenu = null;
+    private final android.graphics.Rect mTextMenuRect = new android.graphics.Rect();
+
+    public void showTextMenu(final int x, final int y, final int width, final int height) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (Build.VERSION.SDK_INT < 23 || view == null || sHiddenEditText == null || sFocusedElementId <= 0) return;
+                mTextMenuRect.set(x, y, x + width, y + height);
+                if (mTextMenu != null) {
+                    mTextMenu.invalidateContentRect();
+                    mTextMenu.invalidate();
+                    return;
+                }
+                mTextMenu = view.startActionMode(new TextMenuCallback(), ActionMode.TYPE_FLOATING);
+            }
+        });
+    }
+
+    public void hideTextMenu() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                finishTextMenu();
+            }
+        });
+    }
+
+    // UI thread only.
+    void finishTextMenu() {
+        if (mTextMenu != null) {
+            ActionMode mode = mTextMenu;
+            mTextMenu = null;
+            mode.finish();
+        }
+    }
+
+    private class TextMenuCallback extends ActionMode.Callback2 {
+        private void populate(Menu menu) {
+            menu.clear();
+            if (sHiddenEditText == null) return;
+            Editable editable = sHiddenEditText.getText();
+            int length = editable != null ? editable.length() : 0;
+            int start = editable != null ? Selection.getSelectionStart(editable) : 0;
+            int end = editable != null ? Selection.getSelectionEnd(editable) : 0;
+            boolean selected = start != end;
+            boolean editableText = !sTextInputReadOnly;
+            boolean secure = sTextInputIsPassword;
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            boolean canPaste = clipboard != null && clipboard.hasPrimaryClip();
+            int order = 0;
+            if (selected && editableText && !secure) {
+                menu.add(Menu.NONE, android.R.id.cut, order++, android.R.string.cut)
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            }
+            if (selected && !secure) {
+                menu.add(Menu.NONE, android.R.id.copy, order++, android.R.string.copy)
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            }
+            if (editableText && canPaste) {
+                menu.add(Menu.NONE, android.R.id.paste, order++, android.R.string.paste)
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            }
+            if (length > 0 && Math.abs(end - start) < length) {
+                menu.add(Menu.NONE, android.R.id.selectAll, order++, android.R.string.selectAll)
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+            }
+        }
+
+        @Override
+        public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+            populate(menu);
+            return menu.size() > 0;
+        }
+
+        @Override
+        public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+            populate(menu);
+            return true;
+        }
+
+        @Override
+        public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+            int id = item.getItemId();
+            if (sHiddenEditText == null || sFocusedElementId <= 0) return false;
+            // The hidden EditText mirrors the field's text and selection; its
+            // edits reach Rust as ordinary editing-state changes.
+            sHiddenEditText.onTextContextMenuItem(id);
+            if (id == android.R.id.selectAll) {
+                mode.invalidate();
+            } else {
+                finishTextMenu();
+            }
+            return true;
+        }
+
+        @Override
+        public void onDestroyActionMode(ActionMode mode) {
+            if (mTextMenu == mode) {
+                mTextMenu = null;
+            }
+        }
+
+        @Override
+        public void onGetContentRect(ActionMode mode, View v, android.graphics.Rect outRect) {
+            outRect.set(mTextMenuRect);
+        }
     }
 
     static {
@@ -511,6 +701,7 @@ public class MainActivity extends Activity {
         layout.addView(view);
         layout.addView(sHiddenEditText);
         setContentView(layout);
+        applyWindowMode(false);
 
         QuadNative.activityOnCreate(this);
 
@@ -525,13 +716,68 @@ public class MainActivity extends Activity {
         //% MAIN_ACTIVITY_ON_RESUME
     }
 
+    // The back button (and back gesture) is delivered to the application as
+    // KeyCode::Back. The application closes the activity with
+    // miniquad::window::order_quit() when it has nothing to go back to.
     @Override
     public void onBackPressed() {
-        Log.w("SAPP", "onBackPressed");
+        QuadNative.surfaceOnKeyDown(KeyEvent.KEYCODE_BACK);
+        QuadNative.surfaceOnKeyUp(KeyEvent.KEYCODE_BACK);
+    }
 
-        // TODO: here is the place to handle request_quit/order_quit/cancel_quit
+    // Orientations follow miniquad's ScreenOrientation order.
+    public void setOrientation(final int orientation) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                int requested;
+                switch (orientation) {
+                    case 1: requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE; break;
+                    case 2: requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT; break;
+                    default: requested = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; break;
+                }
+                setRequestedOrientation(requested);
+            }
+        });
+    }
 
-        super.onBackPressed();
+    // Haptic kinds follow miniquad's HapticFeedback order.
+    public void hapticFeedback(final int kind) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                int constant;
+                switch (kind) {
+                    case 0: constant = android.view.HapticFeedbackConstants.KEYBOARD_TAP; break;
+                    case 1: constant = android.view.HapticFeedbackConstants.VIRTUAL_KEY; break;
+                    case 2: constant = android.view.HapticFeedbackConstants.LONG_PRESS; break;
+                    case 3: constant = android.view.HapticFeedbackConstants.CLOCK_TICK; break;
+                    case 4: constant = Build.VERSION.SDK_INT >= 30
+                        ? android.view.HapticFeedbackConstants.CONFIRM
+                        : android.view.HapticFeedbackConstants.VIRTUAL_KEY; break;
+                    default: constant = Build.VERSION.SDK_INT >= 30
+                        ? android.view.HapticFeedbackConstants.REJECT
+                        : android.view.HapticFeedbackConstants.LONG_PRESS; break;
+                }
+                if (view != null) {
+                    view.performHapticFeedback(constant);
+                }
+            }
+        });
+    }
+
+    // Physical pixels per density-independent pixel, times 1000.
+    public int getDisplayDensityMilli() {
+        return Math.round(getResources().getDisplayMetrics().density * 1000f);
+    }
+
+    public void quitApp() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                finish();
+            }
+        });
     }
 
     @Override
@@ -556,37 +802,206 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == PICK_FILES_REQUEST) {
+            filesPicked(resultCode == RESULT_OK ? data : null);
+            return;
+        }
         //% MAIN_ACTIVITY_ON_ACTIVITY_RESULT
+    }
+
+    // File picker. Picked files are copied into the cache, since a picked
+    // document is only readable while its grant lasts, and handed to Rust
+    // as paths.
+    private static final int PICK_FILES_REQUEST = 0x6d71;
+
+    // mimeTypes: comma-separated (image/*, video/*, */*); extensions:
+    // comma-separated, mapped to MIME types where Android knows them;
+    // media: open the photo picker where there is one.
+    public void openFilePicker(final String mimeTypes, final String extensions, final boolean media, final boolean multiple) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                LinkedHashSet<String> types = new LinkedHashSet<String>();
+                boolean unknownExtension = false;
+                if (!extensions.isEmpty()) {
+                    for (String extension : extensions.split(",")) {
+                        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+                        if (type == null) {
+                            unknownExtension = true;
+                        } else {
+                            types.add(type);
+                        }
+                    }
+                }
+                if (types.isEmpty() || unknownExtension) {
+                    types.clear();
+                    for (String type : mimeTypes.split(",")) {
+                        types.add(type);
+                    }
+                }
+                Intent intent;
+                if (media && Build.VERSION.SDK_INT >= 33) {
+                    intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                    // Images or videos alone; both when no type is set.
+                    if (types.size() == 1 && !types.contains("*/*")) {
+                        intent.setType(types.iterator().next());
+                    }
+                    if (multiple) {
+                        intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit());
+                    }
+                } else {
+                    intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    if (types.size() == 1) {
+                        intent.setType(types.iterator().next());
+                    } else {
+                        intent.setType("*/*");
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                    }
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+                }
+                try {
+                    startActivityForResult(intent, PICK_FILES_REQUEST);
+                } catch (ActivityNotFoundException e) {
+                    QuadNative.filesPicked(new String[0], new String[0]);
+                }
+            }
+        });
+    }
+
+    private void filesPicked(Intent data) {
+        final ArrayList<Uri> uris = new ArrayList<Uri>();
+        if (data != null) {
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    uris.add(clip.getItemAt(i).getUri());
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+        }
+        // Copying a video can take a while: off the UI thread.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File folder = new File(getCacheDir(), "picked-files");
+                deleteContents(folder);
+                ArrayList<String> paths = new ArrayList<String>();
+                ArrayList<String> names = new ArrayList<String>();
+                for (int i = 0; i < uris.size(); i++) {
+                    String name = displayName(uris.get(i));
+                    // One folder per file keeps same-named files apart.
+                    File file = new File(new File(folder, Integer.toString(i)), safeFileName(name));
+                    if (copy(uris.get(i), file)) {
+                        paths.add(file.getAbsolutePath());
+                        names.add(name);
+                    }
+                }
+                final String[] pathArray = paths.toArray(new String[0]);
+                final String[] nameArray = names.toArray(new String[0]);
+                // Native callbacks reach Rust from the UI thread only.
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        QuadNative.filesPicked(pathArray, nameArray);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String displayName(Uri uri) {
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null);
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                return cursor.getString(0);
+            }
+        } catch (Exception e) {
+            Log.w("SAPP", "No name for a picked file: " + e);
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        String last = uri.getLastPathSegment();
+        return last != null ? last : "file";
+    }
+
+    private static String safeFileName(String name) {
+        String safe = name.replace('/', '_').replace('\\', '_');
+        return safe.isEmpty() || safe.equals(".") || safe.equals("..") ? "file" : safe;
+    }
+
+    private boolean copy(Uri uri, File file) {
+        file.getParentFile().mkdirs();
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(file)) {
+            if (in == null) return false;
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w("SAPP", "Could not copy a picked file: " + e);
+            file.delete();
+            return false;
+        }
+    }
+
+    private static void deleteContents(File folder) {
+        File[] children = folder.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isDirectory()) deleteContents(child);
+            child.delete();
+        }
     }
 
     public void setFullScreen(final boolean fullscreen) {
         runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    View decorView = getWindow().getDecorView();
+            @Override
+            public void run() {
+                applyWindowMode(fullscreen);
+            }
+        });
+    }
 
-                    if (fullscreen) {
-                        getWindow().setFlags(LayoutParams.FLAG_LAYOUT_NO_LIMITS, LayoutParams.FLAG_LAYOUT_NO_LIMITS);
-                        if (Build.VERSION.SDK_INT >= 28) {
-                            getWindow().getAttributes().layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                        }
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            getWindow().setDecorFitsSystemWindows(false);
-                        } else {
-                            int uiOptions = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
-                            decorView.setSystemUiVisibility(uiOptions);
-                        }
-                    }
-                    else {
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            getWindow().setDecorFitsSystemWindows(true);
-                        } else {
-                          decorView.setSystemUiVisibility(0);
-                        }
-
-                    }
+    // The content always lays out behind the system bars and the keyboard
+    // (ResizingLayout pads for the bars itself), so the window never resizes
+    // when the keyboard opens. Full screen additionally hides the bars.
+    @SuppressWarnings("deprecation")
+    private void applyWindowMode(boolean fullscreen) {
+        Window window = getWindow();
+        window.setSoftInputMode(LayoutParams.SOFT_INPUT_ADJUST_RESIZE | LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED);
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.getAttributes().layoutInDisplayCutoutMode = fullscreen
+                ? LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                : LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                if (fullscreen) {
+                    controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else {
+                    controller.show(WindowInsets.Type.systemBars());
                 }
-            });
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (fullscreen) {
+                flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            }
+            window.getDecorView().setSystemUiVisibility(flags);
+        }
     }
 
     public void showKeyboard(final boolean show) {

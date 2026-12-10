@@ -5,13 +5,15 @@ use crate::wl_request;
 pub struct WaylandDnD {
     data_offer: Option<*mut wl_data_offer>,
     enter_serial: Option<core::ffi::c_uint>,
+    /// Where the pointer is over the window, in logical pixels.
+    position: (f32, f32),
 }
 
 pub(super) unsafe extern "C" fn data_offer_handle_source_actions(
     data: *mut ::core::ffi::c_void,
     data_offer: *mut wl_data_offer,
     actions: ::core::ffi::c_uint,
-) {
+) { unsafe {
     if actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY == 1 {
         let display: &mut WaylandPayload = &mut *(data as *mut _);
         wl_request!(
@@ -22,20 +24,21 @@ pub(super) unsafe extern "C" fn data_offer_handle_source_actions(
             WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
         );
     }
-}
+}}
 
 pub(super) unsafe extern "C" fn data_device_handle_enter(
     data: *mut ::core::ffi::c_void,
     data_device: *mut wl_data_device,
     serial: core::ffi::c_uint,
     _surface: *mut wl_surface,
-    _surface_x: i32,
-    _surface_y: i32,
+    surface_x: wl_fixed_t,
+    surface_y: wl_fixed_t,
     data_offer: *mut wl_data_offer,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     assert_eq!(data_device, display.data_device);
     display.drag_n_drop.enter_serial = Some(serial);
+    display.drag_n_drop.position = (wl_fixed_to_double(surface_x), wl_fixed_to_double(surface_y));
     display.drag_n_drop.data_offer = Some(data_offer);
     // only accept utf8 strings
     let mime_type = std::ffi::CString::new("UTF8_STRING").unwrap();
@@ -46,22 +49,34 @@ pub(super) unsafe extern "C" fn data_device_handle_enter(
         serial,
         mime_type.as_ptr()
     );
-}
+}}
+
+pub(super) unsafe extern "C" fn data_device_handle_motion(
+    data: *mut ::core::ffi::c_void,
+    data_device: *mut wl_data_device,
+    _time: core::ffi::c_uint,
+    surface_x: wl_fixed_t,
+    surface_y: wl_fixed_t,
+) { unsafe {
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    assert_eq!(data_device, display.data_device);
+    display.drag_n_drop.position = (wl_fixed_to_double(surface_x), wl_fixed_to_double(surface_y));
+}}
 
 pub(super) unsafe extern "C" fn data_device_handle_leave(
     data: *mut ::core::ffi::c_void,
     data_device: *mut wl_data_device,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     assert_eq!(data_device, display.data_device);
     display.drag_n_drop.enter_serial = None;
     display.drag_n_drop.data_offer = None;
-}
+}}
 
 pub(super) unsafe extern "C" fn data_device_handle_drop(
     data: *mut ::core::ffi::c_void,
     data_device: *mut wl_data_device,
-) {
+) { unsafe {
     let display: &mut WaylandPayload = &mut *(data as *mut _);
     assert_eq!(data_device, display.data_device);
     if let Some(data_offer) = display.drag_n_drop.data_offer {
@@ -78,8 +93,9 @@ pub(super) unsafe extern "C" fn data_device_handle_drop(
             (display.client.wl_proxy_destroy)(data_offer as _);
             display.drag_n_drop.data_offer = None;
             if let Ok(filenames) = String::from_utf8(bytes) {
-                display.events.push(WaylandEvent::FilesDropped(filenames));
+                let position = display.drag_n_drop.position;
+                display.events.push(WaylandEvent::FilesDropped(filenames, position));
             }
         }
     }
-}
+}}

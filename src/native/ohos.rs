@@ -10,12 +10,18 @@ use hms_opengtx_binding::{
     OpenGtxContext, PictureQualityMaxLevel, ResolutionValue, SceneId, Vector3,
 };
 use ohos_bundle_binding::get_bundle_info;
+use ohos_display_binding::{
+    default_display_density_pixel, default_display_virtual_pixel_ratio, on_display_change,
+    DisplayListener,
+};
 use ohos_hilog_binding::{hilog_error, hilog_fatal, hilog_info};
 use ohos_ime_binding::IME;
 use ohos_init_binding::canIUse;
 use ohos_input_sys::input_manager::*;
+use ohos_pasteboard_binding::Pasteboard;
 use ohos_qos_binding::{set_thread_qos, QosLevel::UserInteractive};
 use ohos_sys_opaque_types::{Input_AxisEvent, Input_MouseEvent, Input_TouchEvent};
+use ohos_udmf_binding::{UdmfData, UdmfRecord, UdsPlainText};
 use ohos_xcomponent_binding::{WindowRaw, XComponent};
 use ohos_xcomponent_sys::{
     OH_NativeXComponent, OH_NativeXComponent_GetKeyEvent, OH_NativeXComponent_GetKeyEventAction,
@@ -62,6 +68,7 @@ enum Message {
         window: WindowRaw,
     },
     SurfaceDestroyed,
+    DisplayChanged,
     Touch {
         phase: TouchPhase,
         touch_id: u64,
@@ -224,6 +231,24 @@ fn is_opengtx_enabled() -> bool {
     OPENGTX_ENABLED.load(Ordering::Acquire)
 }
 
+fn query_dpi_scale(high_dpi: bool) -> f32 {
+    if !high_dpi {
+        return 1.0;
+    }
+    let scale = default_display_density_pixel().or_else(|_| default_display_virtual_pixel_ratio());
+    match scale {
+        Ok(density) if density.is_finite() && density > 0.0 => density,
+        Ok(density) => {
+            hilog_error!("Invalid OHOS display density: {}", density);
+            1.0
+        }
+        Err(err) => {
+            hilog_error!("Failed to query OHOS display density: {:?}", err);
+            1.0
+        }
+    }
+}
+
 fn current_thread_id() -> i32 {
     unsafe extern "C" {
         fn gettid() -> i32;
@@ -258,6 +283,7 @@ struct MainThreadState {
     messages_tx: mpsc::Sender<Message>,
     ime: Option<IME>,
     ime_enabled: bool,
+    _display_listener: Option<DisplayListener>,
 }
 
 impl MainThreadState {
@@ -325,9 +351,12 @@ impl MainThreadState {
                 width,
                 height,
             } => {
-                let mut d = crate::native_display().lock().unwrap();
-                d.screen_width = width as _;
-                d.screen_height = height as _;
+                {
+                    let mut d = crate::native_display().lock().unwrap();
+                    d.screen_width = width as _;
+                    d.screen_height = height as _;
+                    d.dpi_scale = query_dpi_scale(d.high_dpi);
+                }
                 if is_opengtx_enabled() {
                     match &mut self.opengtx {
                         Some(opengtx) => opengtx.dispatch_scene_info(width, height),
@@ -340,6 +369,21 @@ impl MainThreadState {
                     opengtx.deactivate();
                 }
                 self.event_handler.resize_event(width as _, height as _);
+            }
+            Message::DisplayChanged => {
+                let resize = {
+                    let mut d = crate::native_display().lock().unwrap();
+                    let dpi_scale = query_dpi_scale(d.high_dpi);
+                    if (d.dpi_scale - dpi_scale).abs() > f32::EPSILON {
+                        d.dpi_scale = dpi_scale;
+                        Some((d.screen_width as f32, d.screen_height as f32))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((width, height)) = resize {
+                    self.event_handler.resize_event(width, height);
+                }
             }
             Message::Touch {
                 phase,
@@ -410,7 +454,8 @@ impl MainThreadState {
                     self.hide_keyboard();
                 }
             }
-            SetImeEnabled(enabled) => {
+            request @ (StartTextInput(_) | StopTextInput) => {
+                let enabled = matches!(request, StartTextInput(_));
                 self.set_ime_enabled(enabled);
             }
             _ => {}
@@ -571,11 +616,10 @@ where
 {
     use std::panic;
     panic::set_hook(Box::new(|info| hilog_fatal!(info)));
-    let env = OHOS_ENV.as_ref().expect("OHOS_ENV is not initialized");
-    let exports = OHOS_EXPORTS
-        .as_ref()
-        .expect("OHOS_EXPORTS is not initialized");
-    let xcomponent = XComponent::init(*env, *exports).expect("Failed to initialize XComponent");
+    let env = unsafe { (*(&raw const OHOS_ENV)).expect("OHOS_ENV is not initialized") };
+    let exports =
+        unsafe { (*(&raw const OHOS_EXPORTS)).expect("OHOS_EXPORTS is not initialized") };
+    let xcomponent = XComponent::init(env, exports).expect("Failed to initialize XComponent");
     let _ = register_xcomponent_callbacks(&xcomponent);
     OPENGTX_ENABLED.store(
         !std::path::Path::new(OPENGTX_DISABLE_FLAG_PATH).exists(),
@@ -605,6 +649,7 @@ where
     MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx2));
     let state_tx = tx.clone();
     thread::spawn(move || {
+        let _ = &f;
         //set thread QoS to USER INTERACTIVE
         let result = set_thread_qos(UserInteractive);
         if let Err(e) = result {
@@ -663,9 +708,10 @@ where
         }
 
         let clipboard = Box::new(OHOSClipboard {});
-
+        let dpi_scale = query_dpi_scale(conf.high_dpi);
         crate::set_or_replace_display(NativeDisplayData {
             high_dpi: conf.high_dpi,
+            dpi_scale,
             blocking_event_loop: conf.platform.blocking_event_loop,
             ..NativeDisplayData::new(
                 screen_width as _,
@@ -674,6 +720,22 @@ where
                 clipboard,
             )
         });
+        let display_listener = if conf.high_dpi {
+            let display_tx = std::sync::Mutex::new(state_tx.clone());
+            match on_display_change(move |_display_id| {
+                if let Ok(tx) = display_tx.lock() {
+                    let _ = tx.send(Message::DisplayChanged);
+                }
+            }) {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    hilog_error!("Failed to register OHOS display change listener: {:?}", err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let event_handler = f.0();
         let mut s = MainThreadState {
             libegl,
@@ -688,6 +750,7 @@ where
             messages_tx: state_tx,
             ime: None,
             ime_enabled: false,
+            _display_listener: display_listener,
             quit: false,
             fullscreen: conf.fullscreen,
             update_requested: true,
@@ -806,6 +869,7 @@ pub fn set_interceptor_state(state: bool) -> bool {
         unsafe {
             let ret = OH_Input_AddInputEventInterceptor(callback, std::ptr::null_mut());
             if ret.is_err() {
+                drop(Box::from_raw(callback));
                 hilog_info!("add input Event Interceptor failed , ret: {:?}", ret);
                 call_request_callback(
                     r#"{"action":"interceptor_state","state":false}"#.to_string(),
@@ -832,7 +896,7 @@ pub fn set_interceptor_state(state: bool) -> bool {
     return true;
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn touch_event_callback(touch_event: *const Input_TouchEvent) {
     if INTERCEPTOR.load(Ordering::Acquire) == 0 {
         return;
@@ -942,12 +1006,89 @@ impl OHOSClipboard {
         OHOSClipboard {}
     }
 }
+
+//TODO: OHOSClipBoard needs optimized for ArkTS safe, udmf and pasteboard may not work now
 impl crate::native::Clipboard for OHOSClipboard {
     fn get(&mut self) -> Option<String> {
-        // TODO: not support currently, needs to request permissions.
+        let pasteboard = match Pasteboard::try_new() {
+            Ok(pb) => pb,
+            Err(err) => {
+                hilog_error!("Failed to create OHOS pasteboard: {:?}", err);
+                return None;
+            }
+        };
+        if !pasteboard.has_data() {
+            return None;
+        }
+        let mut udmf_data = match pasteboard.data() {
+            Ok(data) => data,
+            Err(err) => {
+                hilog_error!("Failed to read OHOS pasteboard data: {:?}", err);
+                return None;
+            }
+        };
+        if let Ok(plain_text) = udmf_data.primary_plain_text() {
+            match plain_text.get_content() {
+                Ok(text) => return Some(text),
+                Err(err) => {
+                    hilog_error!("Failed to read OHOS primary plain text: {:?}", err);
+                }
+            }
+        }
+        if let Ok(records) = udmf_data.records() {
+            for record in records {
+                if let Ok(plain_text) = record.plain_text() {
+                    if let Ok(text) = plain_text.get_content() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
         None
     }
-    fn set(&mut self, _data: &str) {
-        // TODO: not support currently, needs to request permissions.
+
+    fn set(&mut self, data: &str) {
+        let pasteboard = match Pasteboard::try_new() {
+            Ok(pb) => pb,
+            Err(err) => {
+                hilog_error!("Failed to create OHOS pasteboard: {:?}", err);
+                return;
+            }
+        };
+        let sanitized: std::borrow::Cow<'_, str> = if data.contains('\0') {
+            std::borrow::Cow::Owned(data.replace('\0', ""))
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
+        let plain_text = UdsPlainText::new();
+        if let Err(err) = plain_text.set_content(sanitized.as_ref()) {
+            hilog_error!("Failed to set OHOS plain text content: {:?}", err);
+            return;
+        }
+        let record = match UdmfRecord::try_new() {
+            Ok(record) => record,
+            Err(err) => {
+                hilog_error!("Failed to create OHOS UDMF record: {:?}", err);
+                return;
+            }
+        };
+        if let Err(err) = record.add(plain_text.into()) {
+            hilog_error!("Failed to add plain text to OHOS UDMF record: {:?}", err);
+            return;
+        }
+        let mut udmf_data = match UdmfData::try_new() {
+            Ok(data) => data,
+            Err(err) => {
+                hilog_error!("Failed to create OHOS UDMF data: {:?}", err);
+                return;
+            }
+        };
+        if let Err(err) = udmf_data.add_record(&record) {
+            hilog_error!("Failed to add record to OHOS UDMF data: {:?}", err);
+            return;
+        }
+        if let Err(err) = pasteboard.set_data(&udmf_data) {
+            hilog_error!("Failed to write OHOS pasteboard data: {:?}", err);
+        }
     }
 }
